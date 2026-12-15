@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.provider.CallLog
 import android.provider.ContactsContract
+import android.util.Log
 import android.widget.ArrayAdapter
 import android.widget.ListView
 import android.widget.Toast
@@ -20,7 +21,6 @@ import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
-    // عدد الأيام التي يُعد بعدها الشخص "منقطع التواصل" (يمكنك تعديل الرقم مثلاً إلى 14 أو 30)
     private val inactiveDaysThreshold = 7L
 
     private val requiredPermissions = arrayOf(
@@ -37,7 +37,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "تم تفعيل المتابعة بنجاح", Toast.LENGTH_SHORT).show()
             syncAndLoadInactiveContacts()
         } else {
-            Toast.makeText(this, "التطبيق يحتاج الصلاحيات لقراءة سجل المكالمات وجهات الاتصال", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "التطبيق يحتاج الصلاحيات لقراءة سجل المكالمات", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -49,13 +49,6 @@ class MainActivity : AppCompatActivity() {
             syncAndLoadInactiveContacts()
         } else {
             checkAndRequestPermissions()
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (hasAllPermissions()) {
-            syncAndLoadInactiveContacts()
         }
     }
 
@@ -74,141 +67,158 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private data class ContactSummary(
+    private data class InactiveItem(
         val phoneNumber: String,
         val name: String?,
-        val lastContactTimestamp: Long,
+        val callTypeLabel: String,
+        val statusCode: String,
+        val lastTimestamp: Long,
         val daysAgo: Long
     )
 
     private fun syncAndLoadInactiveContacts() {
-        val lvCalls = findViewById<ListView>(R.id.lvCalls)
-        val dao = AppDatabase.getInstance(this).followUpDao()
+        val lvCalls = findViewById<ListView>(R.id.lvCalls) ?: return
 
         lifecycleScope.launch {
-            val inactiveList = withContext(Dispatchers.IO) {
-                val latestInteractionMap = scanSystemCallLog()
-                val now = System.currentTimeMillis()
-                val result = mutableListOf<ContactSummary>()
+            try {
+                val inactiveList = withContext(Dispatchers.IO) {
+                    val latestMap = scanAllCallTypes()
+                    val now = System.currentTimeMillis()
+                    val dao = try {
+                        AppDatabase.getInstance(this@MainActivity).followUpDao()
+                    } catch (e: Exception) {
+                        Log.e("CallTracker", "خطأ في تهيئة قاعدة البيانات", e)
+                        null
+                    }
 
-                for ((number, info) in latestInteractionMap) {
-                    val (name, lastDate) = info
-                    val days = TimeUnit.MILLISECONDS.toDays(now - lastDate)
-                    val status = if (days >= inactiveDaysThreshold) "UNREACHED" else "CONTACTED"
+                    val results = mutableListOf<InactiveItem>()
 
-                    dao.upsertContact(
-                        FollowUpContact(
-                            phoneNumber = number,
-                            name = name,
-                            status = status,
-                            lastCallTimestamp = lastDate
-                        )
-                    )
+                    for (entry in latestMap.values) {
+                        val days = TimeUnit.MILLISECONDS.toDays(now - entry.lastTimestamp)
+                        if (days >= inactiveDaysThreshold) {
+                            results.add(entry.copy(daysAgo = days))
+                            try {
+                                dao?.upsertContact(
+                                    FollowUpContact(
+                                        phoneNumber = entry.phoneNumber,
+                                        name = entry.name,
+                                        status = entry.statusCode,
+                                        lastCallTimestamp = entry.lastTimestamp
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                Log.e("CallTracker", "تعذر حفظ الرقم ${entry.phoneNumber}", e)
+                            }
+                        }
+                    }
 
-                    if (days >= inactiveDaysThreshold) {
-                        result.add(
-                            ContactSummary(
-                                phoneNumber = number,
-                                name = name,
-                                lastContactTimestamp = lastDate,
-                                daysAgo = days
-                            )
-                        )
+                    results.sortedByDescending { it.daysAgo }
+                }
+
+                val rows = if (inactiveList.isEmpty()) {
+                    listOf("لا توجد مكالمات صادرة أو مستلمة أو مفقودة منذ $inactiveDaysThreshold أيام أو أكثر.")
+                } else {
+                    inactiveList.map { item ->
+                        val title = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+                        "$title (${item.callTypeLabel})\n${item.phoneNumber} • منذ ${item.daysAgo} يوم"
                     }
                 }
 
-                // ترتيب القائمة من الأطول انقطاعًا إلى الأقصر
-                result.sortedByDescending { it.daysAgo }
-            }
+                lvCalls.adapter = ArrayAdapter(
+                    this@MainActivity,
+                    android.R.layout.simple_list_item_1,
+                    rows
+                )
 
-            val rows = if (inactiveList.isEmpty()) {
-                listOf("لا يوجد أشخاص انقطع التواصل معهم منذ $inactiveDaysThreshold أيام أو أكثر.")
-            } else {
-                inactiveList.map { item ->
-                    val displayName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
-                    "$displayName\n${item.phoneNumber} • آخر تواصل منذ ${item.daysAgo} يوم"
+                if (inactiveList.isNotEmpty()) {
+                    lvCalls.setOnItemClickListener { _, _, position, _ ->
+                        if (position in inactiveList.indices) {
+                            showActionDialog(inactiveList[position])
+                        }
+                    }
+                } else {
+                    lvCalls.setOnItemClickListener(null)
                 }
-            }
-
-            lvCalls.adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_list_item_1,
-                rows
-            )
-
-            if (inactiveList.isNotEmpty()) {
-                lvCalls.setOnItemClickListener { _, _, position, _ ->
-                    val selected = inactiveList[position]
-                    showActionDialog(selected)
-                }
-            } else {
-                lvCalls.setOnItemClickListener(null)
+            } catch (e: Exception) {
+                Log.e("CallTracker", "خطأ أثناء تحميل القائمة", e)
+                Toast.makeText(this@MainActivity, "حدث خطأ أثناء قراءة السجل", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    /**
-     * يقرأ سجل المكالمات ويحدد تاريخ آخر تواصل فعلي (أو آخر مكالمة) لكل رقم
-     */
-    private fun scanSystemCallLog(): Map<String, Pair<String?, Long>> {
-        val latestContactMap = mutableMapOf<String, Pair<String?, Long>>()
-        val fallbackCallMap = mutableMapOf<String, Pair<String?, Long>>()
+    private fun scanAllCallTypes(): Map<String, InactiveItem> {
+        val map = mutableMapOf<String, InactiveItem>()
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return map
+        }
 
         val projection = arrayOf(
             CallLog.Calls.NUMBER,
             CallLog.Calls.CACHED_NAME,
             CallLog.Calls.TYPE,
-            CallLog.Calls.DURATION,
             CallLog.Calls.DATE
         )
 
-        contentResolver.query(
-            CallLog.Calls.CONTENT_URI,
-            projection,
-            null,
-            null,
-            "${CallLog.Calls.DATE} DESC"
-        )?.use { cursor ->
-            val numIdx = cursor.getColumnIndexOrThrow(CallLog.Calls.NUMBER)
-            val nameIdx = cursor.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME)
-            val typeIdx = cursor.getColumnIndexOrThrow(CallLog.Calls.TYPE)
-            val durIdx = cursor.getColumnIndexOrThrow(CallLog.Calls.DURATION)
-            val dateIdx = cursor.getColumnIndexOrThrow(CallLog.Calls.DATE)
+        try {
+            contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${CallLog.Calls.DATE} DESC"
+            )?.use { cursor ->
+                val numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER)
+                val nameIdx = cursor.getColumnIndex(CallLog.Calls.CACHED_NAME)
+                val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
+                val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
 
-            while (cursor.moveToNext()) {
-                val rawNum = cursor.getString(numIdx) ?: continue
-                val date = cursor.getLong(dateIdx)
-                if (rawNum.isBlank() || date <= 0L) continue
+                while (cursor.moveToNext()) {
+                    val rawNum = if (numIdx >= 0) cursor.getString(numIdx) else null
+                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                    if (rawNum.isNullOrBlank() || date <= 0L) continue
 
-                val cleanNum = rawNum.trim().replace(Regex("\\s+"), "")
-                val type = cursor.getInt(typeIdx)
-                val duration = cursor.getLong(durIdx)
+                    val cleanNum = rawNum.trim().replace(Regex("\\s+"), "")
+                    if (map.containsKey(cleanNum)) continue
 
-                val isRealConversation = (type == CallLog.Calls.OUTGOING_TYPE || type == CallLog.Calls.INCOMING_TYPE) && duration > 15
+                    val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else -1
+                    val (label, code) = when (type) {
+                        CallLog.Calls.OUTGOING_TYPE -> "صادرة" to "OUTGOING_OLD"
+                        CallLog.Calls.INCOMING_TYPE -> "مستلمة" to "INCOMING_OLD"
+                        CallLog.Calls.MISSED_TYPE -> "مفقودة" to "MISSED"
+                        else -> "أخرى" to "UNREACHED"
+                    }
 
-                if (isRealConversation && !latestContactMap.containsKey(cleanNum)) {
-                    val cachedName = cursor.getString(nameIdx)
-                    val resolvedName = cachedName?.takeIf { it.isNotBlank() } ?: lookupContactName(cleanNum)
-                    latestContactMap[cleanNum] = Pair(resolvedName, date)
-                }
+                    val cachedName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    val resolvedName = cachedName?.takeIf { it.isNotBlank() }
+                        ?: lookupContactNameSafe(cleanNum)
 
-                if (!fallbackCallMap.containsKey(cleanNum)) {
-                    val cachedName = cursor.getString(nameIdx)
-                    val resolvedName = cachedName?.takeIf { it.isNotBlank() } ?: lookupContactName(cleanNum)
-                    fallbackCallMap[cleanNum] = Pair(resolvedName, date)
+                    map[cleanNum] = InactiveItem(
+                        phoneNumber = cleanNum,
+                        name = resolvedName,
+                        callTypeLabel = label,
+                        statusCode = code,
+                        lastTimestamp = date,
+                        daysAgo = 0L
+                    )
                 }
             }
+        } catch (e: Exception) {
+            Log.e("CallTracker", "خطأ أثناء قراءة CallLog", e)
         }
 
-        // دمج النتائج: نعتمد تاريخ آخر محادثة فعلية، وإن لم توجد نعتمد آخر محاولة اتصال
-        val combined = mutableMapOf<String, Pair<String?, Long>>()
-        for ((num, fallback) in fallbackCallMap) {
-            combined[num] = latestContactMap[num] ?: fallback
-        }
-        return combined
+        return map
     }
 
-    private fun lookupContactName(phoneNumber: String): String? {
+    private fun lookupContactNameSafe(phoneNumber: String): String? {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return null
+        }
+
         return try {
             val uri = ContactsContract.PhoneLookup.CONTENT_FILTER_URI.buildUpon()
                 .appendPath(phoneNumber)
@@ -227,23 +237,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showActionDialog(contact: ContactSummary) {
-        val displayName = contact.name?.takeIf { it.isNotBlank() } ?: contact.phoneNumber
-        val model = FollowUpContact(
-            phoneNumber = contact.phoneNumber,
-            name = contact.name,
-            status = "UNREACHED",
-            lastCallTimestamp = contact.lastContactTimestamp
+    private fun showActionDialog(item: InactiveItem) {
+        val displayName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+        val contact = FollowUpContact(
+            phoneNumber = item.phoneNumber,
+            name = item.name,
+            status = item.statusCode,
+            lastCallTimestamp = item.lastTimestamp
         )
 
         AlertDialog.Builder(this)
             .setTitle(displayName)
-            .setMessage("آخر تواصل منذ ${contact.daysAgo} يوم (${contact.phoneNumber})")
+            .setMessage("نوع آخر مكالمة: ${item.callTypeLabel}\nمنذ ${item.daysAgo} يوم (${item.phoneNumber})")
             .setPositiveButton("اتصال") { _, _ ->
-                onCallClick(model)
+                onCallClick(contact)
             }
             .setNegativeButton("واتساب") { _, _ ->
-                onWhatsAppClick(model)
+                onWhatsAppClick(contact)
             }
             .setNeutralButton("إغلاق", null)
             .show()
