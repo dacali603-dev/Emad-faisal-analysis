@@ -8,11 +8,15 @@ import android.graphics.Color
 import android.os.Bundle
 import android.provider.CallLog
 import android.provider.ContactsContract
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -35,23 +39,48 @@ import java.util.concurrent.TimeUnit
 class MainActivity : AppCompatActivity() {
 
     private val inactiveDaysThreshold = 7L
+    private val archiveSplitDays = 120L
+    private val maxContactLookupsPerSync = 25
+
     private val archivePrefsName = "call_tracker_archive_prefs"
     private val archiveKey = "tracked_calls_json"
+    private val settingsPrefsName = "call_tracker_settings_prefs"
+    private val darkModeKey = "is_dark_mode"
 
     private enum class FilterMode {
         ALL_INACTIVE,
         DAY_OF_WEEK,
-        SPECIFIC_DATE
+        SPECIFIC_DATE,
+        OLD_ARCHIVE_120_PLUS,
+        DAYS_GREATER_THAN,
+        DAYS_BETWEEN,
+        DATE_RANGE
     }
 
     private var currentFilterMode = FilterMode.ALL_INACTIVE
-    private var selectedCalendarDayOfWeek: Int? = null // Calendar.SATURDAY .. Calendar.FRIDAY
+    private var selectedCalendarDayOfWeek: Int? = null
     private var selectedDayOfWeekLabel: String? = null
-    private var selectedSpecificDateKey: String? = null // yyyy-MM-dd
+    private var selectedSpecificDateKey: String? = null
+
+    private var minDaysFilter: Long? = null
+    private var maxDaysFilter: Long? = null
+    private var startDateMillisFilter: Long? = null
+    private var endDateMillisFilter: Long? = null
+
+    private var searchQuery: String = ""
     private var allTrackedEntries: List<TrackedEntry> = emptyList()
 
+    private var isDarkMode = false
+
+    private lateinit var rootLayout: ViewGroup
+    private lateinit var etSearch: EditText
     private lateinit var tvFilterStatus: TextView
     private lateinit var lvCalls: ListView
+    private lateinit var btnAll: Button
+    private lateinit var btnWeekday: Button
+    private lateinit var btnAdvancedFilter: Button
+    private lateinit var btnTheme: Button
+    private lateinit var btnOldArchive: Button
 
     private val requiredPermissions = arrayOf(
         Manifest.permission.READ_PHONE_STATE,
@@ -75,8 +104,14 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        isDarkMode = getSharedPreferences(settingsPrefsName, Context.MODE_PRIVATE)
+            .getBoolean(darkModeKey, false)
+
         lvCalls = findViewById(R.id.lvCalls)
-        setupFilterControlsAboveList()
+        rootLayout = (lvCalls.parent as? ViewGroup) ?: (findViewById(android.R.id.content) as ViewGroup)
+
+        setupControlsAboveList()
+        applyThemeColors()
 
         if (hasAllPermissions()) {
             syncAndLoadData()
@@ -85,11 +120,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * يضيف شريط أزرار لاختيار (كل المنقطعين / يوم من الأسبوع مثل السبت أو الأحد / تاريخ محدد)
-     * دون الحاجة لتعديل ملف XML
-     */
-    private fun setupFilterControlsAboveList() {
+    private fun resetCustomFilters() {
+        selectedCalendarDayOfWeek = null
+        selectedDayOfWeekLabel = null
+        selectedSpecificDateKey = null
+        minDaysFilter = null
+        maxDaysFilter = null
+        startDateMillisFilter = null
+        endDateMillisFilter = null
+    }
+
+    private fun setupControlsAboveList() {
         val parent = lvCalls.parent as? ViewGroup ?: return
         val indexInParent = parent.indexOfChild(lvCalls)
 
@@ -98,60 +139,284 @@ class MainActivity : AppCompatActivity() {
             setPadding(16, 12, 16, 8)
         }
 
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        etSearch = EditText(this).apply {
+            hint = "بحث بالاسم أو الرقم أو الملاحظة..."
+            textSize = 14f
+            setPadding(20, 14, 20, 14)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    searchQuery = s?.toString()?.trim().orEmpty()
+                    renderFilteredList()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
         }
 
-        val btnAll = Button(this).apply {
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 6, 0, 0)
+        }
+
+        btnAll = Button(this).apply {
             text = "المنقطعة"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 6
+                marginEnd = 4
             }
             setOnClickListener {
+                resetCustomFilters()
                 currentFilterMode = FilterMode.ALL_INACTIVE
-                selectedCalendarDayOfWeek = null
-                selectedDayOfWeekLabel = null
-                selectedSpecificDateKey = null
                 renderFilteredList()
             }
         }
 
-        val btnWeekday = Button(this).apply {
+        btnWeekday = Button(this).apply {
             text = "يوم أسبوع"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 3
-                marginEnd = 3
+                marginStart = 4
+                marginEnd = 4
             }
             setOnClickListener { showWeekdayPickerDialog() }
         }
 
-        val btnDate = Button(this).apply {
-            text = "تاريخ محدد"
+        btnAdvancedFilter = Button(this).apply {
+            text = "أيام / تاريخ"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 6
+                marginStart = 4
             }
-            setOnClickListener { showSpecificDatePickerDialog() }
+            setOnClickListener { showAdvancedFilterMenu() }
         }
 
-        btnRow.addView(btnAll)
-        btnRow.addView(btnWeekday)
-        btnRow.addView(btnDate)
+        row1.addView(btnAll)
+        row1.addView(btnWeekday)
+        row1.addView(btnAdvancedFilter)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 6, 0, 0)
+        }
+
+        btnTheme = Button(this).apply {
+            text = if (isDarkMode) "الوضع النهاري" else "الوضع الداكن"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 4
+            }
+            setOnClickListener {
+                isDarkMode = !isDarkMode
+                getSharedPreferences(settingsPrefsName, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(darkModeKey, isDarkMode)
+                    .apply()
+                btnTheme.text = if (isDarkMode) "الوضع النهاري" else "الوضع الداكن"
+                applyThemeColors()
+                renderFilteredList()
+            }
+        }
+
+        btnOldArchive = Button(this).apply {
+            text = "أرشيف +120ي"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 4
+            }
+            setOnClickListener {
+                resetCustomFilters()
+                currentFilterMode = FilterMode.OLD_ARCHIVE_120_PLUS
+                renderFilteredList()
+            }
+        }
+
+        row2.addView(btnTheme)
+        row2.addView(btnOldArchive)
 
         tvFilterStatus = TextView(this).apply {
-            text = "عرض: المنقطعة منذ $inactiveDaysThreshold أيام فأكثر"
+            text = "عرض: المنقطعة من $inactiveDaysThreshold إلى $archiveSplitDays يوم"
             textSize = 13f
-            setTextColor(Color.DKGRAY)
-            setPadding(4, 6, 4, 4)
+            setPadding(4, 8, 4, 4)
         }
 
-        container.addView(btnRow)
+        container.addView(etSearch)
+        container.addView(row1)
+        container.addView(row2)
         container.addView(tvFilterStatus)
 
         parent.addView(container, indexInParent)
+    }
+
+    private fun applyThemeColors() {
+        val bgColor = if (isDarkMode) Color.parseColor("#121212") else Color.parseColor("#FFFFFF")
+        val subTextColor = if (isDarkMode) Color.parseColor("#B0B0B0") else Color.parseColor("#555555")
+        val btnBg = if (isDarkMode) Color.parseColor("#242424") else Color.parseColor("#E8ECEF")
+        val btnText = if (isDarkMode) Color.parseColor("#FFFFFF") else Color.parseColor("#111111")
+        val inputBg = if (isDarkMode) Color.parseColor("#1E1E1E") else Color.parseColor("#F5F7F9")
+        val inputText = if (isDarkMode) Color.parseColor("#FFFFFF") else Color.parseColor("#111111")
+        val hintText = if (isDarkMode) Color.parseColor("#888888") else Color.parseColor("#777777")
+
+        rootLayout.setBackgroundColor(bgColor)
+        lvCalls.setBackgroundColor(bgColor)
+        tvFilterStatus.setTextColor(subTextColor)
+
+        etSearch.setBackgroundColor(inputBg)
+        etSearch.setTextColor(inputText)
+        etSearch.setHintTextColor(hintText)
+
+        for (btn in listOf(btnAll, btnWeekday, btnAdvancedFilter, btnTheme, btnOldArchive)) {
+            btn.setBackgroundColor(btnBg)
+            btn.setTextColor(btnText)
+        }
+    }
+
+    private fun showAdvancedFilterMenu() {
+        val options = arrayOf(
+            "أيام: أكبر من عدد أيام محدد",
+            "أيام: بين فترة وفترة (من يوم إلى يوم)",
+            "تاريخ: من تاريخ إلى تاريخ",
+            "تاريخ: يوم واحد محدد",
+            "إلغاء الفلاتر والعودة للكل"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("فلترة حسب الأيام أو التاريخ")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showGreaterThanDaysDialog()
+                    1 -> showBetweenDaysDialog()
+                    2 -> pickDateRangeStart()
+                    3 -> showSpecificDatePickerDialog()
+                    4 -> {
+                        resetCustomFilters()
+                        currentFilterMode = FilterMode.ALL_INACTIVE
+                        renderFilteredList()
+                    }
+                }
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showGreaterThanDaysDialog() {
+        val input = EditText(this).apply {
+            hint = "مثال: 15 أو 30"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setPadding(40, 24, 40, 24)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("الأيام أكبر من")
+            .setMessage("أدخل عدد الأيام (سيتم عرض السجلات الأكبر من هذا الرقم):")
+            .setView(input)
+            .setPositiveButton("تطبيق") { _, _ ->
+                val value = input.text.toString().trim().toLongOrNull()
+                if (value != null && value >= 0L) {
+                    resetCustomFilters()
+                    minDaysFilter = value
+                    currentFilterMode = FilterMode.DAYS_GREATER_THAN
+                    renderFilteredList()
+                } else {
+                    Toast.makeText(this, "أدخل رقم أيام صحيح", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showBetweenDaysDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+
+        val etFrom = EditText(this).apply {
+            hint = "من يوم (مثال: 7)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+
+        val etTo = EditText(this).apply {
+            hint = "إلى يوم (مثال: 30)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+
+        box.addView(etFrom)
+        box.addView(etTo)
+
+        AlertDialog.Builder(this)
+            .setTitle("الأيام بين فترة وفترة")
+            .setView(box)
+            .setPositiveButton("تطبيق") { _, _ ->
+                val fromVal = etFrom.text.toString().trim().toLongOrNull()
+                val toVal = etTo.text.toString().trim().toLongOrNull()
+                if (fromVal != null && toVal != null && fromVal >= 0L && toVal >= fromVal) {
+                    resetCustomFilters()
+                    minDaysFilter = fromVal
+                    maxDaysFilter = toVal
+                    currentFilterMode = FilterMode.DAYS_BETWEEN
+                    renderFilteredList()
+                } else {
+                    Toast.makeText(this, "تأكد أن البداية أصغر أو تساوي النهاية", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun pickDateRangeStart() {
+        val cal = Calendar.getInstance()
+        Toast.makeText(this, "اختر تاريخ البداية", Toast.LENGTH_SHORT).show()
+        DatePickerDialog(
+            this,
+            { _, year, month, dayOfMonth ->
+                val startCal = Calendar.getInstance().apply {
+                    set(Calendar.YEAR, year)
+                    set(Calendar.MONTH, month)
+                    set(Calendar.DAY_OF_MONTH, dayOfMonth)
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                pickDateRangeEnd(startCal.timeInMillis)
+            },
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH),
+            cal.get(Calendar.DAY_OF_MONTH)
+        ).show()
+    }
+
+    private fun pickDateRangeEnd(startMillis: Long) {
+        val cal = Calendar.getInstance().apply { timeInMillis = startMillis }
+        Toast.makeText(this, "اختر تاريخ النهاية", Toast.LENGTH_SHORT).show()
+        DatePickerDialog(
+            this,
+            { _, year, month, dayOfMonth ->
+                val endCal = Calendar.getInstance().apply {
+                    set(Calendar.YEAR, year)
+                    set(Calendar.MONTH, month)
+                    set(Calendar.DAY_OF_MONTH, dayOfMonth)
+                    set(Calendar.HOUR_OF_DAY, 23)
+                    set(Calendar.MINUTE, 59)
+                    set(Calendar.SECOND, 59)
+                    set(Calendar.MILLISECOND, 999)
+                }
+                if (endCal.timeInMillis < startMillis) {
+                    Toast.makeText(this, "تاريخ النهاية يجب أن يكون بعد البداية", Toast.LENGTH_SHORT).show()
+                    return@DatePickerDialog
+                }
+                resetCustomFilters()
+                startDateMillisFilter = startMillis
+                endDateMillisFilter = endCal.timeInMillis
+                currentFilterMode = FilterMode.DATE_RANGE
+                renderFilteredList()
+            },
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH),
+            cal.get(Calendar.DAY_OF_MONTH)
+        ).show()
     }
 
     private fun showWeekdayPickerDialog() {
@@ -170,10 +435,10 @@ class MainActivity : AppCompatActivity() {
             .setTitle("اختر يومًا من الأسبوع")
             .setItems(labels) { _, which ->
                 val (label, calDay) = days[which]
+                resetCustomFilters()
                 currentFilterMode = FilterMode.DAY_OF_WEEK
                 selectedDayOfWeekLabel = label
                 selectedCalendarDayOfWeek = calDay
-                selectedSpecificDateKey = null
                 renderFilteredList()
             }
             .setNegativeButton("إلغاء", null)
@@ -190,9 +455,8 @@ class MainActivity : AppCompatActivity() {
                     set(Calendar.MONTH, month)
                     set(Calendar.DAY_OF_MONTH, dayOfMonth)
                 }
+                resetCustomFilters()
                 currentFilterMode = FilterMode.SPECIFIC_DATE
-                selectedCalendarDayOfWeek = null
-                selectedDayOfWeekLabel = null
                 selectedSpecificDateKey = formatDateKey(picked.timeInMillis)
                 renderFilteredList()
             },
@@ -223,7 +487,8 @@ class MainActivity : AppCompatActivity() {
         val callTypeLabel: String,
         val statusCode: String,
         val lastTimestamp: Long,
-        val daysAgo: Long
+        val daysAgo: Long,
+        val note: String = ""
     )
 
     private fun normalizePhoneKey(raw: String): String {
@@ -240,7 +505,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun formatArabicDayAndDate(timestamp: Long): String {
+    private fun formatTimeOnly(timestamp: Long): String {
+        return try {
+            val sdf = SimpleDateFormat("hh:mm a", Locale.getDefault())
+            sdf.format(Date(timestamp))
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun formatArabicDayDateAndTime(timestamp: Long): String {
         return try {
             val cal = Calendar.getInstance().apply { timeInMillis = timestamp }
             val dayName = when (cal.get(Calendar.DAY_OF_WEEK)) {
@@ -254,7 +528,9 @@ class MainActivity : AppCompatActivity() {
                 else -> ""
             }
             val dateStr = formatDateKey(timestamp)
-            if (dayName.isNotBlank()) "$dayName $dateStr" else dateStr
+            val timeStr = formatTimeOnly(timestamp)
+            val datePart = if (dayName.isNotBlank()) "$dayName $dateStr" else dateStr
+            if (timeStr.isNotBlank()) "$datePart • $timeStr" else datePart
         } catch (_: Exception) {
             formatDateKey(timestamp)
         }
@@ -276,7 +552,8 @@ class MainActivity : AppCompatActivity() {
                 val name = obj.optString("name", "").takeIf { it.isNotBlank() }
                 val label = obj.optString("callTypeLabel", "مكالمة").ifBlank { "مكالمة" }
                 val code = obj.optString("statusCode", "UNREACHED").ifBlank { "UNREACHED" }
-                map[k] = TrackedEntry(phone, name, label, code, ts, 0L)
+                val note = obj.optString("note", "")
+                map[k] = TrackedEntry(phone, name, label, code, ts, 0L, note)
             }
         } catch (e: Exception) {
             Log.e("CallTracker", "خطأ في قراءة الأرشيف المحلي", e)
@@ -294,6 +571,7 @@ class MainActivity : AppCompatActivity() {
                     put("callTypeLabel", entry.callTypeLabel)
                     put("statusCode", entry.statusCode)
                     put("lastTimestamp", entry.lastTimestamp)
+                    put("note", entry.note)
                 }
                 root.put(k, obj)
             }
@@ -303,6 +581,20 @@ class MainActivity : AppCompatActivity() {
                 .apply()
         } catch (e: Exception) {
             Log.e("CallTracker", "خطأ في حفظ الأرشيف المحلي", e)
+        }
+    }
+
+    private fun updateNoteForNumber(phoneNumber: String, newNote: String) {
+        val key = normalizePhoneKey(phoneNumber)
+        if (key.isBlank()) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val map = loadArchiveMap()
+            val existing = map[key] ?: return@launch
+            map[key] = existing.copy(note = newNote.trim())
+            saveArchiveMap(map)
+            withContext(Dispatchers.Main) {
+                syncAndLoadData()
+            }
         }
     }
 
@@ -318,19 +610,20 @@ class MainActivity : AppCompatActivity() {
                         null
                     }
 
-                    // 1) تحميل الأرشيف الطويل المدى (يتجاوز حد 13 يومًا في سجل النظام)
                     val mergedByKey = loadArchiveMap()
-
-                    // 2) قراءة أحدث عملية تواصل لكل رقم من سجل الهاتف (صادرة، واردة، مفقودة)
-                    val latestFromSystem = scanLatestFromSystemLog()
+                    val latestFromSystem = scanLatestFromSystemLog(mergedByKey)
 
                     for ((key, sysEntry) in latestFromSystem) {
                         val existing = mergedByKey[key]
-                        // نعتمد دائمًا الأحدث زمنيًا؛ فإذا جاءت واردة بعد صادرة أو صادرة بعد واردة يُحدّث التاريخ والنوع
                         val newestEntry = if (existing == null || sysEntry.lastTimestamp >= existing.lastTimestamp) {
-                            sysEntry.copy(name = sysEntry.name ?: existing?.name)
+                            sysEntry.copy(
+                                name = sysEntry.name ?: existing?.name,
+                                note = existing?.note.orEmpty()
+                            )
                         } else {
-                            existing.copy(name = existing.name ?: sysEntry.name)
+                            existing.copy(
+                                name = existing.name ?: sysEntry.name
+                            )
                         }
 
                         mergedByKey[key] = newestEntry
@@ -346,15 +639,6 @@ class MainActivity : AppCompatActivity() {
                             )
                         } catch (e: Exception) {
                             Log.e("CallTracker", "تعذر حفظ ${newestEntry.phoneNumber} في Room", e)
-                        }
-                    }
-
-                    for ((key, entry) in mergedByKey.toMap()) {
-                        if (entry.name.isNullOrBlank()) {
-                            val resolved = lookupContactNameSafe(entry.phoneNumber)
-                            if (!resolved.isNullOrBlank()) {
-                                mergedByKey[key] = entry.copy(name = resolved)
-                            }
                         }
                     }
 
@@ -375,52 +659,134 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun matchesSearchQuery(entry: TrackedEntry): Boolean {
+        if (searchQuery.isBlank()) return true
+        val q = searchQuery.lowercase(Locale.getDefault())
+        val normalizedQ = normalizePhoneKey(searchQuery)
+        val nameMatch = entry.name?.lowercase(Locale.getDefault())?.contains(q) == true
+        val phoneMatch = entry.phoneNumber.lowercase(Locale.getDefault()).contains(q) ||
+            (normalizedQ.isNotBlank() && normalizePhoneKey(entry.phoneNumber).contains(normalizedQ))
+        val noteMatch = entry.note.lowercase(Locale.getDefault()).contains(q)
+        return nameMatch || phoneMatch || noteMatch
+    }
+
     private fun renderFilteredList() {
-        val displayed: List<TrackedEntry> = when (currentFilterMode) {
+        val modeFiltered: List<TrackedEntry> = when (currentFilterMode) {
             FilterMode.ALL_INACTIVE -> {
-                tvFilterStatus.text = "عرض: المنقطعة منذ $inactiveDaysThreshold أيام فأكثر (شطب من تواصل مؤخرًا)"
-                allTrackedEntries
-                    .filter { it.daysAgo >= inactiveDaysThreshold }
+                val list = allTrackedEntries
+                    .filter { it.daysAgo in inactiveDaysThreshold..archiveSplitDays }
                     .sortedByDescending { it.daysAgo }
+                tvFilterStatus.text = "المنقطعة من $inactiveDaysThreshold إلى $archiveSplitDays يوم (${list.size})"
+                list
+            }
+
+            FilterMode.OLD_ARCHIVE_120_PLUS -> {
+                val list = allTrackedEntries
+                    .filter { it.daysAgo > archiveSplitDays }
+                    .sortedByDescending { it.daysAgo }
+                tvFilterStatus.text = "الأرشيف القديم أكثر من $archiveSplitDays يوم (${list.size})"
+                list
             }
 
             FilterMode.DAY_OF_WEEK -> {
                 val targetDay = selectedCalendarDayOfWeek
                 val label = selectedDayOfWeekLabel ?: ""
-                tvFilterStatus.text = "عرض: مكالمات يوم $label"
-                allTrackedEntries.filter { entry ->
+                val list = allTrackedEntries.filter { entry ->
                     if (targetDay == null) false
                     else {
                         val cal = Calendar.getInstance().apply { timeInMillis = entry.lastTimestamp }
                         cal.get(Calendar.DAY_OF_WEEK) == targetDay
                     }
                 }
+                tvFilterStatus.text = "مكالمات يوم $label (${list.size})"
+                list
             }
 
             FilterMode.SPECIFIC_DATE -> {
                 val dateKey = selectedSpecificDateKey.orEmpty()
-                tvFilterStatus.text = "عرض: مكالمات تاريخ $dateKey"
-                allTrackedEntries.filter { entry ->
+                val list = allTrackedEntries.filter { entry ->
                     formatDateKey(entry.lastTimestamp) == dateKey
+                }
+                tvFilterStatus.text = "مكالمات تاريخ $dateKey (${list.size})"
+                list
+            }
+
+            FilterMode.DAYS_GREATER_THAN -> {
+                val minVal = minDaysFilter ?: 0L
+                val list = allTrackedEntries
+                    .filter { it.daysAgo > minVal }
+                    .sortedByDescending { it.daysAgo }
+                tvFilterStatus.text = "أيام أكبر من $minVal يوم (${list.size})"
+                list
+            }
+
+            FilterMode.DAYS_BETWEEN -> {
+                val minVal = minDaysFilter ?: 0L
+                val maxVal = maxDaysFilter ?: Long.MAX_VALUE
+                val list = allTrackedEntries
+                    .filter { it.daysAgo in minVal..maxVal }
+                    .sortedByDescending { it.daysAgo }
+                tvFilterStatus.text = "أيام بين $minVal و $maxVal يوم (${list.size})"
+                list
+            }
+
+            FilterMode.DATE_RANGE -> {
+                val startMillis = startDateMillisFilter ?: 0L
+                val endMillis = endDateMillisFilter ?: Long.MAX_VALUE
+                val list = allTrackedEntries.filter { entry ->
+                    entry.lastTimestamp in startMillis..endMillis
+                }
+                tvFilterStatus.text = "من ${formatDateKey(startMillis)} إلى ${formatDateKey(endMillis)} (${list.size})"
+                list
+            }
+        }
+
+        val displayed = modeFiltered.filter { matchesSearchQuery(it) }
+        if (searchQuery.isNotBlank()) {
+            tvFilterStatus.text = "${tvFilterStatus.text} • مطابقة البحث: ${displayed.size}"
+        }
+
+        val primaryTextColor = if (isDarkMode) Color.parseColor("#FFFFFF") else Color.parseColor("#111111")
+        val secondaryTextColor = if (isDarkMode) Color.parseColor("#BDBDBD") else Color.parseColor("#444444")
+        val noteTextColor = if (isDarkMode) Color.parseColor("#90CAF9") else Color.parseColor("#0D47A1")
+
+        val rows = if (displayed.isEmpty()) {
+            listOf("لا توجد سجلات مطابقة للاختيار أو البحث الحالي.")
+        } else {
+            displayed.map { item ->
+                val titleName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+                val header = "$titleName • ${item.callTypeLabel}"
+                val whenText = formatArabicDayDateAndTime(item.lastTimestamp)
+                val details = "الرقم: ${item.phoneNumber} | آخر اتصال: منذ ${item.daysAgo} يوم ($whenText)"
+                if (item.note.isNotBlank()) {
+                    "$header\n$details\nملاحظة: ${item.note}"
+                } else {
+                    "$header\n$details"
                 }
             }
         }
 
-        val rows = if (displayed.isEmpty()) {
-            listOf("لا توجد سجلات مطابقة للاختيار الحالي.")
-        } else {
-            displayed.map { item ->
-                val title = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
-                val whenText = formatArabicDayAndDate(item.lastTimestamp)
-                "$title (${item.callTypeLabel}) • آخر اتصال: منذ ${item.daysAgo} يوم ($whenText)\n${item.phoneNumber}"
-            }
-        }
-
-        lvCalls.adapter = ArrayAdapter(
+        val adapter = object : ArrayAdapter<String>(
             this,
             android.R.layout.simple_list_item_1,
             rows
-        )
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = super.getView(position, convertView, parent)
+                val tv = view.findViewById<TextView>(android.R.id.text1)
+                tv.textSize = 14f
+                tv.setPadding(20, 16, 20, 16)
+                if (displayed.isEmpty()) {
+                    tv.setTextColor(secondaryTextColor)
+                } else {
+                    val item = displayed[position]
+                    tv.setTextColor(if (item.note.isNotBlank()) noteTextColor else primaryTextColor)
+                }
+                return view
+            }
+        }
+
+        lvCalls.adapter = adapter
 
         if (displayed.isNotEmpty()) {
             lvCalls.setOnItemClickListener { _, _, position, _ ->
@@ -433,8 +799,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun scanLatestFromSystemLog(): Map<String, TrackedEntry> {
+    private fun scanLatestFromSystemLog(existingArchive: Map<String, TrackedEntry>): Map<String, TrackedEntry> {
         val map = mutableMapOf<String, TrackedEntry>()
+        var lookupsUsed = 0
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG)
             != PackageManager.PERMISSION_GRANTED
@@ -462,7 +829,6 @@ class MainActivity : AppCompatActivity() {
                 val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
                 val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
 
-                // لأن الترتيب DESC فالأول لكل رقم هو أحدث عملية تواصل فعلية
                 while (cursor.moveToNext()) {
                     val rawNum = if (numIdx >= 0) cursor.getString(numIdx) else null
                     val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
@@ -481,8 +847,15 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val cachedName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    val archivedName = existingArchive[key]?.name
                     val resolvedName = cachedName?.takeIf { it.isNotBlank() }
-                        ?: lookupContactNameSafe(cleanNum)
+                        ?: archivedName
+                        ?: if (lookupsUsed < maxContactLookupsPerSync) {
+                            lookupsUsed++
+                            lookupContactNameSafe(cleanNum)
+                        } else {
+                            null
+                        }
 
                     map[key] = TrackedEntry(
                         phoneNumber = cleanNum,
@@ -490,7 +863,8 @@ class MainActivity : AppCompatActivity() {
                         callTypeLabel = label,
                         statusCode = code,
                         lastTimestamp = date,
-                        daysAgo = 0L
+                        daysAgo = 0L,
+                        note = existingArchive[key]?.note.orEmpty()
                     )
                 }
             }
@@ -528,7 +902,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showActionDialog(item: TrackedEntry) {
         val displayName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
-        val whenText = formatArabicDayAndDate(item.lastTimestamp)
+        val whenText = formatArabicDayDateAndTime(item.lastTimestamp)
         val contact = FollowUpContact(
             phoneNumber = item.phoneNumber,
             name = item.name,
@@ -536,16 +910,44 @@ class MainActivity : AppCompatActivity() {
             lastCallTimestamp = item.lastTimestamp
         )
 
+        val message = buildString {
+            append("نوع آخر مكالمة: ${item.callTypeLabel}\n")
+            append("آخر اتصال: منذ ${item.daysAgo} يوم ($whenText)\n")
+            append("الرقم: ${item.phoneNumber}")
+            if (item.note.isNotBlank()) {
+                append("\nملاحظة: ${item.note}")
+            }
+        }
+
         AlertDialog.Builder(this)
             .setTitle(displayName)
-            .setMessage("آخر عملية تواصل: ${item.callTypeLabel}\nالتاريخ واليوم: $whenText (منذ ${item.daysAgo} يوم)\nالرقم: ${item.phoneNumber}")
+            .setMessage(message)
             .setPositiveButton("اتصال") { _, _ ->
                 onCallClick(contact)
             }
             .setNegativeButton("واتساب") { _, _ ->
                 onWhatsAppClick(contact)
             }
-            .setNeutralButton("إغلاق", null)
+            .setNeutralButton("ملاحظة") { _, _ ->
+                showEditNoteDialog(item)
+            }
+            .show()
+    }
+
+    private fun showEditNoteDialog(item: TrackedEntry) {
+        val input = EditText(this).apply {
+            setText(item.note)
+            hint = "اكتب ملاحظة لهذا الرقم..."
+            setPadding(40, 24, 40, 24)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("ملاحظة: ${item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber}")
+            .setView(input)
+            .setPositiveButton("حفظ") { _, _ ->
+                updateNoteForNumber(item.phoneNumber, input.text.toString())
+            }
+            .setNegativeButton("إلغاء", null)
             .show()
     }
 
