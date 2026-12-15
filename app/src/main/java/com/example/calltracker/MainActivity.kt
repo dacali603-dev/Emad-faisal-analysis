@@ -54,7 +54,8 @@ class MainActivity : AppCompatActivity() {
         OLD_ARCHIVE_120_PLUS,
         DAYS_GREATER_THAN,
         DAYS_BETWEEN,
-        DATE_RANGE
+        DATE_RANGE,
+        NOTES_ONLY
     }
 
     private var currentFilterMode = FilterMode.ALL_INACTIVE
@@ -81,6 +82,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnAdvancedFilter: Button
     private lateinit var btnTheme: Button
     private lateinit var btnOldArchive: Button
+    private lateinit var btnNotes: Button
 
     private val requiredPermissions = arrayOf(
         Manifest.permission.READ_PHONE_STATE,
@@ -224,6 +226,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = 4
+                marginEnd = 4
             }
             setOnClickListener {
                 resetCustomFilters()
@@ -232,8 +235,22 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        btnNotes = Button(this).apply {
+            text = "الملاحظات"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 4
+            }
+            setOnClickListener {
+                resetCustomFilters()
+                currentFilterMode = FilterMode.NOTES_ONLY
+                renderFilteredList()
+            }
+        }
+
         row2.addView(btnTheme)
         row2.addView(btnOldArchive)
+        row2.addView(btnNotes)
 
         tvFilterStatus = TextView(this).apply {
             text = "عرض: المنقطعة من $inactiveDaysThreshold إلى $archiveSplitDays يوم"
@@ -266,7 +283,7 @@ class MainActivity : AppCompatActivity() {
         etSearch.setTextColor(inputText)
         etSearch.setHintTextColor(hintText)
 
-        for (btn in listOf(btnAll, btnWeekday, btnAdvancedFilter, btnTheme, btnOldArchive)) {
+        for (btn in listOf(btnAll, btnWeekday, btnAdvancedFilter, btnTheme, btnOldArchive, btnNotes)) {
             btn.setBackgroundColor(btnBg)
             btn.setTextColor(btnText)
         }
@@ -651,6 +668,8 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 allTrackedEntries = allEntries
+                val notesCount = allEntries.count { it.note.isNotBlank() }
+                btnNotes.text = if (notesCount > 0) "الملاحظات ($notesCount)" else "الملاحظات"
                 renderFilteredList()
             } catch (e: Exception) {
                 Log.e("CallTracker", "خطأ أثناء تحميل البيانات", e)
@@ -671,7 +690,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderFilteredList() {
+        val notesCount = allTrackedEntries.count { it.note.isNotBlank() }
+        btnNotes.text = if (notesCount > 0) "الملاحظات ($notesCount)" else "الملاحظات"
+
         val modeFiltered: List<TrackedEntry> = when (currentFilterMode) {
+            FilterMode.NOTES_ONLY -> {
+                val list = allTrackedEntries
+                    .filter { it.note.isNotBlank() }
+                    .sortedByDescending { it.lastTimestamp }
+                tvFilterStatus.text = "الأشخاص ذوو الملاحظات (${list.size})"
+                list
+            }
+
             FilterMode.ALL_INACTIVE -> {
                 val list = allTrackedEntries
                     .filter { it.daysAgo in inactiveDaysThreshold..archiveSplitDays }
@@ -751,7 +781,12 @@ class MainActivity : AppCompatActivity() {
         val noteTextColor = if (isDarkMode) Color.parseColor("#90CAF9") else Color.parseColor("#0D47A1")
 
         val rows = if (displayed.isEmpty()) {
-            listOf("لا توجد سجلات مطابقة للاختيار أو البحث الحالي.")
+            listOf(
+                if (currentFilterMode == FilterMode.NOTES_ONLY)
+                    "لا توجد ملاحظات مسجلة حتى الآن."
+                else
+                    "لا توجد سجلات مطابقة للاختيار أو البحث الحالي."
+            )
         } else {
             displayed.map { item ->
                 val titleName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
@@ -759,7 +794,11 @@ class MainActivity : AppCompatActivity() {
                 val whenText = formatArabicDayDateAndTime(item.lastTimestamp)
                 val details = "الرقم: ${item.phoneNumber} | آخر اتصال: منذ ${item.daysAgo} يوم ($whenText)"
                 if (item.note.isNotBlank()) {
-                    "$header\n$details\nملاحظة: ${item.note}"
+                    if (currentFilterMode == FilterMode.NOTES_ONLY) {
+                        "$header\nملاحظة: ${item.note}\n$details"
+                    } else {
+                        "$header\n$details\nملاحظة: ${item.note}"
+                    }
                 } else {
                     "$header\n$details"
                 }
