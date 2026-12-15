@@ -15,24 +15,32 @@ class CallStateReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == TelephonyManager.ACTION_PHONE_STATE_CHANGED) {
-            val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
-            val state = when (stateStr) {
-                TelephonyManager.EXTRA_STATE_IDLE -> TelephonyManager.CALL_STATE_IDLE
-                TelephonyManager.EXTRA_STATE_OFFHOOK -> TelephonyManager.CALL_STATE_OFFHOOK
-                TelephonyManager.EXTRA_STATE_RINGING -> TelephonyManager.CALL_STATE_RINGING
-                else -> TelephonyManager.CALL_STATE_IDLE
-            }
+        try {
+            if (intent.action == TelephonyManager.ACTION_PHONE_STATE_CHANGED) {
+                val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
+                val state = when (stateStr) {
+                    TelephonyManager.EXTRA_STATE_IDLE -> TelephonyManager.CALL_STATE_IDLE
+                    TelephonyManager.EXTRA_STATE_OFFHOOK -> TelephonyManager.CALL_STATE_OFFHOOK
+                    TelephonyManager.EXTRA_STATE_RINGING -> TelephonyManager.CALL_STATE_RINGING
+                    else -> TelephonyManager.CALL_STATE_IDLE
+                }
 
-            // التحقق من أن المكالمة قد انتهت للتو (كانت نشطة أو ترن وأصبحت IDLE)
-            if (lastState != TelephonyManager.CALL_STATE_IDLE && state == TelephonyManager.CALL_STATE_IDLE) {
-                // تأخير لمدة ثانيتين حتى يكتب النظام سجل المكالمة
-                Handler(Looper.getMainLooper()).postDelayed({
-                    val callHelper = CallLogHelper(context)
-                    callHelper.processLastCall()
-                }, 2000)
+                // التحقق من أن المكالمة قد انتهت للتو (كانت نشطة أو ترن وأصبحت IDLE)
+                if (lastState != TelephonyManager.CALL_STATE_IDLE && state == TelephonyManager.CALL_STATE_IDLE) {
+                    val appContext = context.applicationContext
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        try {
+                            val callHelper = CallLogHelper(appContext)
+                            callHelper.processLastCall()
+                        } catch (e: Exception) {
+                            Log.e("CallTracker", "خطأ أثناء معالجة المكالمة الأخيرة", e)
+                        }
+                    }, 2000)
+                }
+                lastState = state
             }
-            lastState = state
+        } catch (e: Exception) {
+            Log.e("CallTracker", "خطأ في CallStateReceiver", e)
         }
     }
 }
