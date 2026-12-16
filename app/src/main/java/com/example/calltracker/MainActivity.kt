@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,7 +22,6 @@ import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
-import android.graphics.Typeface
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -920,31 +920,56 @@ class MainActivity : AppCompatActivity() {
         val details = "الرقم: ${item.phoneNumber} | منذ ${item.daysAgo} يوم ($whenText)"
 
         val titleColor = if (isDarkMode) Color.parseColor("#FFFFFF") else Color.parseColor("#111111")
-        val noteColor = if (isDarkMode) Color.parseColor("#90CAF9") else Color.parseColor("#0D47A1")
-        val metaColor = if (isDarkMode) Color.parseColor("#A5A5A5") else Color.parseColor("#666666")
+        val noteColor = if (isDarkMode) Color.parseColor("#80D8FF") else Color.parseColor("#0D47A1")
+        val metaColor = if (isDarkMode) Color.parseColor("#9E9E9E") else Color.parseColor("#6E6E6E")
 
         val builder = SpannableStringBuilder()
 
-        val headerStart = builder.length
-        builder.append(header)
-        builder.setSpan(StyleSpan(Typeface.BOLD), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        builder.setSpan(ForegroundColorSpan(titleColor), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        builder.setSpan(RelativeSizeSpan(1.05f), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-
-        if (item.note.isNotBlank()) {
-            val noteLine = "\nملاحظة: ${item.note}"
+        if (isNotesView && item.note.isNotBlank()) {
+            // 1) الملاحظة أولاً بخط واضح وجميل
+            val noteFirst = "ملاحظة: ${item.note}"
             val noteStart = builder.length
-            builder.append(noteLine)
+            builder.append(noteFirst)
             builder.setSpan(StyleSpan(Typeface.BOLD), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             builder.setSpan(ForegroundColorSpan(noteColor), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            builder.setSpan(RelativeSizeSpan(if (isNotesView) 1.0f else 0.95f), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
+            builder.setSpan(RelativeSizeSpan(1.15f), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
-        val detailsLine = "\n$details"
-        val detailsStart = builder.length
-        builder.append(detailsLine)
-        builder.setSpan(ForegroundColorSpan(metaColor), detailsStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        builder.setSpan(RelativeSizeSpan(0.8f), detailsStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            // 2) الاسم ونوع المكالمة في سطر واضح ومرتب
+            val nameLine = "\n$header"
+            val nameStart = builder.length
+            builder.append(nameLine)
+            builder.setSpan(StyleSpan(Typeface.BOLD), nameStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            builder.setSpan(ForegroundColorSpan(titleColor), nameStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            builder.setSpan(RelativeSizeSpan(0.92f), nameStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+            // 3) باقي البيانات بخط صغير
+            val detailsLine = "\n$details"
+            val detailsStart = builder.length
+            builder.append(detailsLine)
+            builder.setSpan(ForegroundColorSpan(metaColor), detailsStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            builder.setSpan(RelativeSizeSpan(0.72f), detailsStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        } else {
+            val headerStart = builder.length
+            builder.append(header)
+            builder.setSpan(StyleSpan(Typeface.BOLD), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            builder.setSpan(ForegroundColorSpan(titleColor), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            builder.setSpan(RelativeSizeSpan(1.05f), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+            if (item.note.isNotBlank()) {
+                val noteLine = "\nملاحظة: ${item.note}"
+                val noteStart = builder.length
+                builder.append(noteLine)
+                builder.setSpan(StyleSpan(Typeface.BOLD), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                builder.setSpan(ForegroundColorSpan(noteColor), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                builder.setSpan(RelativeSizeSpan(0.95f), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+
+            val detailsLine = "\n$details"
+            val detailsStart = builder.length
+            builder.append(detailsLine)
+            builder.setSpan(ForegroundColorSpan(metaColor), detailsStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            builder.setSpan(RelativeSizeSpan(0.75f), detailsStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
 
         return SpannableString(builder)
     }
@@ -1058,8 +1083,9 @@ class MainActivity : AppCompatActivity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val view = super.getView(position, convertView, parent)
                 val tv = view.findViewById<TextView>(android.R.id.text1)
-                tv.textSize = 14f
-                tv.setPadding(20, 16, 20, 16)
+                tv.textSize = 15f
+                tv.setLineSpacing(6f, 1.05f)
+                tv.setPadding(22, 18, 22, 18)
                 if (displayed.isEmpty()) {
                     tv.setTextColor(secondaryTextColor)
                 }
