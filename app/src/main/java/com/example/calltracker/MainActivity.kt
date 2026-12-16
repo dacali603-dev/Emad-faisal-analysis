@@ -2,14 +2,26 @@ package com.example.calltracker
 
 import android.Manifest
 import android.app.DatePickerDialog
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.CallLog
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.text.Editable
+import android.text.SpannableString
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
+import android.graphics.Typeface
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -30,6 +42,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -40,12 +56,13 @@ class MainActivity : AppCompatActivity() {
 
     private val inactiveDaysThreshold = 7L
     private val archiveSplitDays = 120L
-    private val maxContactLookupsPerSync = 25
+    private val maxContactLookupsPerSync = 60
 
     private val archivePrefsName = "call_tracker_archive_prefs"
     private val archiveKey = "tracked_calls_json"
     private val settingsPrefsName = "call_tracker_settings_prefs"
     private val darkModeKey = "is_dark_mode"
+    private val backupFileName = "call_tracker_backup.json"
 
     private enum class FilterMode {
         ALL_INACTIVE,
@@ -83,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnTheme: Button
     private lateinit var btnOldArchive: Button
     private lateinit var btnNotes: Button
+    private lateinit var btnBackup: Button
 
     private val requiredPermissions = arrayOf(
         Manifest.permission.READ_PHONE_STATE,
@@ -99,6 +117,14 @@ class MainActivity : AppCompatActivity() {
             syncAndLoadData()
         } else {
             Toast.makeText(this, "التطبيق يحتاج الصلاحيات لقراءة سجل المكالمات", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            importBackupFromUri(uri)
         }
     }
 
@@ -207,7 +233,7 @@ class MainActivity : AppCompatActivity() {
             text = if (isDarkMode) "الوضع النهاري" else "الوضع الداكن"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 4
+                marginEnd = 3
             }
             setOnClickListener {
                 isDarkMode = !isDarkMode
@@ -225,8 +251,8 @@ class MainActivity : AppCompatActivity() {
             text = "أرشيف +120ي"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 4
-                marginEnd = 4
+                marginStart = 3
+                marginEnd = 3
             }
             setOnClickListener {
                 resetCustomFilters()
@@ -239,7 +265,8 @@ class MainActivity : AppCompatActivity() {
             text = "الملاحظات"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 4
+                marginStart = 3
+                marginEnd = 3
             }
             setOnClickListener {
                 resetCustomFilters()
@@ -248,9 +275,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        btnBackup = Button(this).apply {
+            text = "نسخ/استيراد"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 3
+            }
+            setOnClickListener { showBackupMenu() }
+        }
+
         row2.addView(btnTheme)
         row2.addView(btnOldArchive)
         row2.addView(btnNotes)
+        row2.addView(btnBackup)
 
         tvFilterStatus = TextView(this).apply {
             text = "عرض: المنقطعة من $inactiveDaysThreshold إلى $archiveSplitDays يوم"
@@ -283,9 +320,180 @@ class MainActivity : AppCompatActivity() {
         etSearch.setTextColor(inputText)
         etSearch.setHintTextColor(hintText)
 
-        for (btn in listOf(btnAll, btnWeekday, btnAdvancedFilter, btnTheme, btnOldArchive, btnNotes)) {
+        for (btn in listOf(btnAll, btnWeekday, btnAdvancedFilter, btnTheme, btnOldArchive, btnNotes, btnBackup)) {
             btn.setBackgroundColor(btnBg)
             btn.setTextColor(btnText)
+        }
+    }
+
+    private fun showBackupMenu() {
+        val options = arrayOf(
+            "حفظ نسخة احتياطية في التنزيلات",
+            "استيراد نسخة احتياطية"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("النسخ الاحتياطي والاستيراد")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> exportBackupToDownloads()
+                    1 -> importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                }
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun exportBackupToDownloads() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val prefs = getSharedPreferences(archivePrefsName, Context.MODE_PRIVATE)
+                val rawJson = prefs.getString(archiveKey, null)
+                val dataMap = loadArchiveMap()
+                val root = JSONObject().apply {
+                    put("exportedAt", System.currentTimeMillis())
+                    put("recordsCount", dataMap.size)
+                    put("records", if (!rawJson.isNullOrBlank()) JSONObject(rawJson) else JSONObject())
+                }
+                val jsonBytes = root.toString(2).toByteArray(Charsets.UTF_8)
+
+                val savedLocation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, backupFileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("تعذر إنشاء ملف في التنزيلات")
+
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(jsonBytes)
+                        out.flush()
+                    } ?: throw IllegalStateException("تعذر فتح مجرى الكتابة")
+
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+                    "التنزيلات/$backupFileName"
+                } else {
+                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                    val outFile = File(downloadsDir, backupFileName)
+                    FileOutputStream(outFile).use { fos ->
+                        fos.write(jsonBytes)
+                        fos.flush()
+                    }
+                    outFile.absolutePath
+                }
+
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "تم حفظ النسخة الاحتياطية في: $savedLocation",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (e: Exception) {
+                Log.e("CallTracker", "خطأ أثناء تصدير النسخة الاحتياطية", e)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "تعذر حفظ النسخة الاحتياطية: ${e.localizedMessage ?: "خطأ غير معروف"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun importBackupFromUri(uri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val contentText = contentResolver.openInputStream(uri)?.use { input ->
+                    BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                } ?: throw IllegalStateException("تعذر قراءة الملف المحدد")
+
+                val parsedRoot = JSONObject(contentText)
+                val recordsObj = parsedRoot.optJSONObject("records") ?: parsedRoot
+
+                val currentMap = loadArchiveMap()
+                val dao = try {
+                    AppDatabase.getInstance(this@MainActivity).followUpDao()
+                } catch (e: Exception) {
+                    Log.e("CallTracker", "تعذر الوصول لقاعدة البيانات أثناء الاستيراد", e)
+                    null
+                }
+
+                var importedCount = 0
+                val keys = recordsObj.keys()
+                while (keys.hasNext()) {
+                    val rawKey = keys.next()
+                    val obj = recordsObj.optJSONObject(rawKey) ?: continue
+                    val phone = obj.optString("phoneNumber", "").trim()
+                    val ts = obj.optLong("lastTimestamp", 0L)
+                    if (phone.isBlank() || ts <= 0L) continue
+
+                    val key = normalizePhoneKey(phone).ifBlank { rawKey }
+                    val name = obj.optString("name", "").takeIf { it.isNotBlank() }
+                    val label = obj.optString("callTypeLabel", "مكالمة").ifBlank { "مكالمة" }
+                    val code = obj.optString("statusCode", "UNREACHED").ifBlank { "UNREACHED" }
+                    val importedNote = obj.optString("note", "").trim()
+
+                    val existing = currentMap[key]
+                    val mergedNote = when {
+                        importedNote.isNotBlank() -> importedNote
+                        existing != null && existing.note.isNotBlank() -> existing.note
+                        else -> ""
+                    }
+                    val newestTs = maxOf(ts, existing?.lastTimestamp ?: 0L)
+                    val resolvedName = name ?: existing?.name
+
+                    currentMap[key] = TrackedEntry(
+                        phoneNumber = phone,
+                        name = resolvedName,
+                        callTypeLabel = if (newestTs == ts) label else (existing?.callTypeLabel ?: label),
+                        statusCode = if (newestTs == ts) code else (existing?.statusCode ?: code),
+                        lastTimestamp = newestTs,
+                        daysAgo = 0L,
+                        note = mergedNote
+                    )
+
+                    try {
+                        dao?.upsertContact(
+                            FollowUpContact(
+                                phoneNumber = phone,
+                                name = resolvedName,
+                                status = code,
+                                lastCallTimestamp = newestTs
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Log.e("CallTracker", "خطأ عند حفظ المستورد في Room للرقم $phone", e)
+                    }
+
+                    importedCount++
+                }
+
+                saveArchiveMap(currentMap)
+
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "تم استيراد $importedCount سجل بنجاح",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    syncAndLoadData()
+                }
+            } catch (e: Exception) {
+                Log.e("CallTracker", "خطأ أثناء استيراد النسخة الاحتياطية", e)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "فشل الاستيراد: تأكد من اختيار ملف نسخة صحيحة",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
     }
 
@@ -436,6 +644,19 @@ class MainActivity : AppCompatActivity() {
         ).show()
     }
 
+    private fun dayLabelForCalendarDay(calDay: Int): String {
+        return when (calDay) {
+            Calendar.SATURDAY -> "السبت"
+            Calendar.SUNDAY -> "الأحد"
+            Calendar.MONDAY -> "الإثنين"
+            Calendar.TUESDAY -> "الثلاثاء"
+            Calendar.WEDNESDAY -> "الأربعاء"
+            Calendar.THURSDAY -> "الخميس"
+            Calendar.FRIDAY -> "الجمعة"
+            else -> "اليوم"
+        }
+    }
+
     private fun showWeekdayPickerDialog() {
         val days = arrayOf(
             "السبت" to Calendar.SATURDAY,
@@ -448,14 +669,26 @@ class MainActivity : AppCompatActivity() {
         )
         val labels = days.map { it.first }.toTypedArray()
 
+        val todayCalDay = Calendar.getInstance().get(Calendar.DAY_OF_WEEK)
+        val todayLabel = dayLabelForCalendarDay(todayCalDay)
+        val defaultIndex = days.indexOfFirst { it.second == todayCalDay }.coerceAtLeast(0)
+
         AlertDialog.Builder(this)
-            .setTitle("اختر يومًا من الأسبوع")
-            .setItems(labels) { _, which ->
+            .setTitle("يوم الأسبوع (الافتراضي: $todayLabel)")
+            .setSingleChoiceItems(labels, defaultIndex) { dialog, which ->
                 val (label, calDay) = days[which]
                 resetCustomFilters()
                 currentFilterMode = FilterMode.DAY_OF_WEEK
                 selectedDayOfWeekLabel = label
                 selectedCalendarDayOfWeek = calDay
+                renderFilteredList()
+                dialog.dismiss()
+            }
+            .setPositiveButton("تطبيق اليوم ($todayLabel)") { _, _ ->
+                resetCustomFilters()
+                currentFilterMode = FilterMode.DAY_OF_WEEK
+                selectedDayOfWeekLabel = todayLabel
+                selectedCalendarDayOfWeek = todayCalDay
                 renderFilteredList()
             }
             .setNegativeButton("إلغاء", null)
@@ -534,16 +767,7 @@ class MainActivity : AppCompatActivity() {
     private fun formatArabicDayDateAndTime(timestamp: Long): String {
         return try {
             val cal = Calendar.getInstance().apply { timeInMillis = timestamp }
-            val dayName = when (cal.get(Calendar.DAY_OF_WEEK)) {
-                Calendar.SATURDAY -> "السبت"
-                Calendar.SUNDAY -> "الأحد"
-                Calendar.MONDAY -> "الإثنين"
-                Calendar.TUESDAY -> "الثلاثاء"
-                Calendar.WEDNESDAY -> "الأربعاء"
-                Calendar.THURSDAY -> "الخميس"
-                Calendar.FRIDAY -> "الجمعة"
-                else -> ""
-            }
+            val dayName = dayLabelForCalendarDay(cal.get(Calendar.DAY_OF_WEEK))
             val dateStr = formatDateKey(timestamp)
             val timeStr = formatTimeOnly(timestamp)
             val datePart = if (dayName.isNotBlank()) "$dayName $dateStr" else dateStr
@@ -639,7 +863,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         } else {
                             existing.copy(
-                                name = existing.name ?: sysEntry.name
+                                name = sysEntry.name ?: existing.name
                             )
                         }
 
@@ -687,6 +911,42 @@ class MainActivity : AppCompatActivity() {
             (normalizedQ.isNotBlank() && normalizePhoneKey(entry.phoneNumber).contains(normalizedQ))
         val noteMatch = entry.note.lowercase(Locale.getDefault()).contains(q)
         return nameMatch || phoneMatch || noteMatch
+    }
+
+    private fun buildStyledRowText(item: TrackedEntry, isNotesView: Boolean): SpannableString {
+        val titleName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+        val header = "$titleName • ${item.callTypeLabel}"
+        val whenText = formatArabicDayDateAndTime(item.lastTimestamp)
+        val details = "الرقم: ${item.phoneNumber} | منذ ${item.daysAgo} يوم ($whenText)"
+
+        val titleColor = if (isDarkMode) Color.parseColor("#FFFFFF") else Color.parseColor("#111111")
+        val noteColor = if (isDarkMode) Color.parseColor("#90CAF9") else Color.parseColor("#0D47A1")
+        val metaColor = if (isDarkMode) Color.parseColor("#A5A5A5") else Color.parseColor("#666666")
+
+        val builder = SpannableStringBuilder()
+
+        val headerStart = builder.length
+        builder.append(header)
+        builder.setSpan(StyleSpan(Typeface.BOLD), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        builder.setSpan(ForegroundColorSpan(titleColor), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        builder.setSpan(RelativeSizeSpan(1.05f), headerStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+        if (item.note.isNotBlank()) {
+            val noteLine = "\nملاحظة: ${item.note}"
+            val noteStart = builder.length
+            builder.append(noteLine)
+            builder.setSpan(StyleSpan(Typeface.BOLD), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            builder.setSpan(ForegroundColorSpan(noteColor), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            builder.setSpan(RelativeSizeSpan(if (isNotesView) 1.0f else 0.95f), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+
+        val detailsLine = "\n$details"
+        val detailsStart = builder.length
+        builder.append(detailsLine)
+        builder.setSpan(ForegroundColorSpan(metaColor), detailsStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        builder.setSpan(RelativeSizeSpan(0.8f), detailsStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+        return SpannableString(builder)
     }
 
     private fun renderFilteredList() {
@@ -776,36 +1036,21 @@ class MainActivity : AppCompatActivity() {
             tvFilterStatus.text = "${tvFilterStatus.text} • مطابقة البحث: ${displayed.size}"
         }
 
-        val primaryTextColor = if (isDarkMode) Color.parseColor("#FFFFFF") else Color.parseColor("#111111")
         val secondaryTextColor = if (isDarkMode) Color.parseColor("#BDBDBD") else Color.parseColor("#444444")
-        val noteTextColor = if (isDarkMode) Color.parseColor("#90CAF9") else Color.parseColor("#0D47A1")
+        val isNotesView = currentFilterMode == FilterMode.NOTES_ONLY
 
-        val rows = if (displayed.isEmpty()) {
+        val rows: List<CharSequence> = if (displayed.isEmpty()) {
             listOf(
-                if (currentFilterMode == FilterMode.NOTES_ONLY)
+                if (isNotesView)
                     "لا توجد ملاحظات مسجلة حتى الآن."
                 else
                     "لا توجد سجلات مطابقة للاختيار أو البحث الحالي."
             )
         } else {
-            displayed.map { item ->
-                val titleName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
-                val header = "$titleName • ${item.callTypeLabel}"
-                val whenText = formatArabicDayDateAndTime(item.lastTimestamp)
-                val details = "الرقم: ${item.phoneNumber} | آخر اتصال: منذ ${item.daysAgo} يوم ($whenText)"
-                if (item.note.isNotBlank()) {
-                    if (currentFilterMode == FilterMode.NOTES_ONLY) {
-                        "$header\nملاحظة: ${item.note}\n$details"
-                    } else {
-                        "$header\n$details\nملاحظة: ${item.note}"
-                    }
-                } else {
-                    "$header\n$details"
-                }
-            }
+            displayed.map { item -> buildStyledRowText(item, isNotesView) }
         }
 
-        val adapter = object : ArrayAdapter<String>(
+        val adapter = object : ArrayAdapter<CharSequence>(
             this,
             android.R.layout.simple_list_item_1,
             rows
@@ -817,9 +1062,6 @@ class MainActivity : AppCompatActivity() {
                 tv.setPadding(20, 16, 20, 16)
                 if (displayed.isEmpty()) {
                     tv.setTextColor(secondaryTextColor)
-                } else {
-                    val item = displayed[position]
-                    tv.setTextColor(if (item.note.isNotBlank()) noteTextColor else primaryTextColor)
                 }
                 return view
             }
@@ -885,16 +1127,17 @@ class MainActivity : AppCompatActivity() {
                         else -> "مكالمة" to "UNREACHED"
                     }
 
-                    val cachedName = if (nameIdx >= 0) cursor.getString(nameIdx) else null
-                    val archivedName = existingArchive[key]?.name
-                    val resolvedName = cachedName?.takeIf { it.isNotBlank() }
-                        ?: archivedName
-                        ?: if (lookupsUsed < maxContactLookupsPerSync) {
-                            lookupsUsed++
-                            lookupContactNameSafe(cleanNum)
-                        } else {
-                            null
-                        }
+                    val cachedName = if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } else null
+                    val archivedName = existingArchive[key]?.name?.takeIf { it.isNotBlank() }
+
+                    val liveContactName = if (lookupsUsed < maxContactLookupsPerSync) {
+                        lookupsUsed++
+                        lookupContactNameSafe(cleanNum)?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+
+                    val resolvedName = liveContactName ?: cachedName ?: archivedName
 
                     map[key] = TrackedEntry(
                         phoneNumber = cleanNum,
