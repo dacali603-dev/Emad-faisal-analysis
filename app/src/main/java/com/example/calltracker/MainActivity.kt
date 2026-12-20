@@ -2,6 +2,7 @@ package com.example.calltracker
 
 import android.Manifest
 import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
@@ -60,6 +61,8 @@ class MainActivity : AppCompatActivity() {
 
     private val archivePrefsName = "call_tracker_archive_prefs"
     private val archiveKey = "tracked_calls_json"
+    private val remindersPrefsName = "call_tracker_reminders_prefs"
+    private val remindersKey = "reminders_json"
     private val settingsPrefsName = "call_tracker_settings_prefs"
     private val darkModeKey = "is_dark_mode"
     private val backupFileName = "call_tracker_backup.json"
@@ -72,8 +75,23 @@ class MainActivity : AppCompatActivity() {
         DAYS_GREATER_THAN,
         DAYS_BETWEEN,
         DATE_RANGE,
-        NOTES_ONLY
+        NOTES_ONLY,
+        REMINDERS_LIST
     }
+
+    private enum class RepeatMode(val label: String) {
+        NONE("مرة واحدة"),
+        DAILY("يومي"),
+        WEEKLY("أسبوعي")
+    }
+
+    private data class FollowUpReminder(
+        val phoneKey: String,
+        val phoneNumber: String,
+        val name: String?,
+        val dueTimestamp: Long,
+        val repeatMode: RepeatMode = RepeatMode.NONE
+    )
 
     private var currentFilterMode = FilterMode.ALL_INACTIVE
     private var selectedCalendarDayOfWeek: Int? = null
@@ -87,6 +105,7 @@ class MainActivity : AppCompatActivity() {
 
     private var searchQuery: String = ""
     private var allTrackedEntries: List<TrackedEntry> = emptyList()
+    private var remindersMap: MutableMap<String, FollowUpReminder> = mutableMapOf()
 
     private var isDarkMode = false
 
@@ -100,6 +119,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnTheme: Button
     private lateinit var btnOldArchive: Button
     private lateinit var btnNotes: Button
+    private lateinit var btnReminders: Button
     private lateinit var btnBackup: Button
 
     private val requiredPermissions = arrayOf(
@@ -134,6 +154,8 @@ class MainActivity : AppCompatActivity() {
 
         isDarkMode = getSharedPreferences(settingsPrefsName, Context.MODE_PRIVATE)
             .getBoolean(darkModeKey, false)
+
+        remindersMap = loadRemindersMap()
 
         lvCalls = findViewById(R.id.lvCalls)
         rootLayout = (lvCalls.parent as? ViewGroup) ?: (findViewById(android.R.id.content) as ViewGroup)
@@ -191,7 +213,7 @@ class MainActivity : AppCompatActivity() {
             text = "المنقطعة"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 4
+                marginEnd = 3
             }
             setOnClickListener {
                 resetCustomFilters()
@@ -204,24 +226,39 @@ class MainActivity : AppCompatActivity() {
             text = "يوم أسبوع"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 4
-                marginEnd = 4
+                marginStart = 3
+                marginEnd = 3
             }
             setOnClickListener { showWeekdayPickerDialog() }
         }
 
         btnAdvancedFilter = Button(this).apply {
-            text = "أيام / تاريخ"
+            text = "أيام/تاريخ"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 4
+                marginStart = 3
+                marginEnd = 3
             }
             setOnClickListener { showAdvancedFilterMenu() }
+        }
+
+        btnReminders = Button(this).apply {
+            text = "التذكيرات"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 3
+            }
+            setOnClickListener {
+                resetCustomFilters()
+                currentFilterMode = FilterMode.REMINDERS_LIST
+                renderFilteredList()
+            }
         }
 
         row1.addView(btnAll)
         row1.addView(btnWeekday)
         row1.addView(btnAdvancedFilter)
+        row1.addView(btnReminders)
 
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -230,7 +267,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnTheme = Button(this).apply {
-            text = if (isDarkMode) "الوضع النهاري" else "الوضع الداكن"
+            text = if (isDarkMode) "نهاري" else "داكن"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = 3
@@ -241,14 +278,14 @@ class MainActivity : AppCompatActivity() {
                     .edit()
                     .putBoolean(darkModeKey, isDarkMode)
                     .apply()
-                btnTheme.text = if (isDarkMode) "الوضع النهاري" else "الوضع الداكن"
+                btnTheme.text = if (isDarkMode) "نهاري" else "داكن"
                 applyThemeColors()
                 renderFilteredList()
             }
         }
 
         btnOldArchive = Button(this).apply {
-            text = "أرشيف +120ي"
+            text = "+120ي"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = 3
@@ -324,6 +361,188 @@ class MainActivity : AppCompatActivity() {
             btn.setBackgroundColor(btnBg)
             btn.setTextColor(btnText)
         }
+        updateRemindersButtonBadge()
+    }
+
+    private fun endOfTodayMillis(): Long {
+        return Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 23)
+            set(Calendar.MINUTE, 59)
+            set(Calendar.SECOND, 59)
+            set(Calendar.MILLISECOND, 999)
+        }.timeInMillis
+    }
+
+    private fun getDueOrTodayReminders(): List<FollowUpReminder> {
+        val endOfToday = endOfTodayMillis()
+        return remindersMap.values
+            .filter { it.dueTimestamp <= endOfToday }
+            .sortedBy { it.dueTimestamp }
+    }
+
+    private fun updateRemindersButtonBadge() {
+        val now = System.currentTimeMillis()
+        val dueTodayOrOverdue = getDueOrTodayReminders()
+        val overdueCount = dueTodayOrOverdue.count { it.dueTimestamp <= now }
+
+        if (overdueCount > 0) {
+            btnReminders.text = "تذكير ($overdueCount)"
+            btnReminders.setBackgroundColor(Color.parseColor("#C62828"))
+            btnReminders.setTextColor(Color.WHITE)
+        } else {
+            val btnBg = if (isDarkMode) Color.parseColor("#242424") else Color.parseColor("#E8ECEF")
+            val btnText = if (isDarkMode) Color.parseColor("#FFFFFF") else Color.parseColor("#111111")
+            btnReminders.text = if (dueTodayOrOverdue.isNotEmpty()) "تذكير (${dueTodayOrOverdue.size})" else "التذكيرات"
+            btnReminders.setBackgroundColor(btnBg)
+            btnReminders.setTextColor(btnText)
+        }
+    }
+
+    private fun loadRemindersMap(): MutableMap<String, FollowUpReminder> {
+        val map = mutableMapOf<String, FollowUpReminder>()
+        try {
+            val raw = getSharedPreferences(remindersPrefsName, Context.MODE_PRIVATE)
+                .getString(remindersKey, null) ?: return map
+            val root = JSONObject(raw)
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val obj = root.optJSONObject(k) ?: continue
+                val phone = obj.optString("phoneNumber", "")
+                val due = obj.optLong("dueTimestamp", 0L)
+                if (phone.isBlank() || due <= 0L) continue
+                val name = obj.optString("name", "").takeIf { it.isNotBlank() }
+                val repeatName = obj.optString("repeatMode", RepeatMode.NONE.name)
+                val repeat = RepeatMode.entries.firstOrNull { it.name == repeatName } ?: RepeatMode.NONE
+                map[k] = FollowUpReminder(k, phone, name, due, repeat)
+            }
+        } catch (e: Exception) {
+            Log.e("CallTracker", "خطأ في تحميل التذكيرات", e)
+        }
+        return map
+    }
+
+    private fun saveRemindersMap() {
+        try {
+            val root = JSONObject()
+            for ((k, r) in remindersMap) {
+                val obj = JSONObject().apply {
+                    put("phoneNumber", r.phoneNumber)
+                    put("name", r.name ?: "")
+                    put("dueTimestamp", r.dueTimestamp)
+                    put("repeatMode", r.repeatMode.name)
+                }
+                root.put(k, obj)
+            }
+            getSharedPreferences(remindersPrefsName, Context.MODE_PRIVATE)
+                .edit()
+                .putString(remindersKey, root.toString())
+                .apply()
+        } catch (e: Exception) {
+            Log.e("CallTracker", "خطأ في حفظ التذكيرات", e)
+        }
+    }
+
+    private fun showScheduleReminderDialog(item: TrackedEntry) {
+        val cal = Calendar.getInstance()
+        val displayName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+
+        val dayOptions = arrayOf(
+            "اليوم",
+            "غدًا",
+            "السبت القادم",
+            "الأحد القادم",
+            "الإثنين القادم",
+            "الثلاثاء القادم",
+            "الأربعاء القادم",
+            "الخميس القادم",
+            "الجمعة القادم"
+        )
+
+        var chosenDayOffset = 0
+        var chosenTargetCalDay: Int? = null
+
+        AlertDialog.Builder(this)
+            .setTitle("تذكير لـ: $displayName")
+            .setSingleChoiceItems(dayOptions, 0) { _, which ->
+                chosenDayOffset = 0
+                chosenTargetCalDay = when (which) {
+                    0 -> null
+                    1 -> {
+                        chosenDayOffset = 1
+                        null
+                    }
+                    2 -> Calendar.SATURDAY
+                    3 -> Calendar.SUNDAY
+                    4 -> Calendar.MONDAY
+                    5 -> Calendar.TUESDAY
+                    6 -> Calendar.WEDNESDAY
+                    7 -> Calendar.THURSDAY
+                    8 -> Calendar.FRIDAY
+                    else -> null
+                }
+            }
+            .setPositiveButton("اختيار الوقت") { _, _ ->
+                TimePickerDialog(
+                    this,
+                    { _, hourOfDay, minute ->
+                        val dueCal = Calendar.getInstance().apply {
+                            if (chosenTargetCalDay != null) {
+                                while (get(Calendar.DAY_OF_WEEK) != chosenTargetCalDay) {
+                                    add(Calendar.DAY_OF_YEAR, 1)
+                                }
+                            } else {
+                                add(Calendar.DAY_OF_YEAR, chosenDayOffset)
+                            }
+                            set(Calendar.HOUR_OF_DAY, hourOfDay)
+                            set(Calendar.MINUTE, minute)
+                            set(Calendar.SECOND, 0)
+                            set(Calendar.MILLISECOND, 0)
+                        }
+                        showRepeatModeDialog(item, dueCal.timeInMillis)
+                    },
+                    cal.get(Calendar.HOUR_OF_DAY),
+                    cal.get(Calendar.MINUTE),
+                    false
+                ).show()
+            }
+            .setNeutralButton("إلغاء التذكير") { _, _ ->
+                val key = normalizePhoneKey(item.phoneNumber)
+                if (remindersMap.remove(key) != null) {
+                    saveRemindersMap()
+                    updateRemindersButtonBadge()
+                    Toast.makeText(this, "تم إلغاء التذكير", Toast.LENGTH_SHORT).show()
+                    renderFilteredList()
+                }
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showRepeatModeDialog(item: TrackedEntry, dueTimestamp: Long) {
+        val modes = RepeatMode.entries.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("تكرار التذكير")
+            .setItems(modes) { _, which ->
+                val repeat = RepeatMode.entries[which]
+                val key = normalizePhoneKey(item.phoneNumber)
+                remindersMap[key] = FollowUpReminder(
+                    phoneKey = key,
+                    phoneNumber = item.phoneNumber,
+                    name = item.name,
+                    dueTimestamp = dueTimestamp,
+                    repeatMode = repeat
+                )
+                saveRemindersMap()
+                updateRemindersButtonBadge()
+                Toast.makeText(
+                    this,
+                    "تم حفظ التذكير (${formatArabicDayDateAndTime(dueTimestamp)} • ${repeat.label})",
+                    Toast.LENGTH_LONG
+                ).show()
+                renderFilteredList()
+            }
+            .show()
     }
 
     private fun showBackupMenu() {
@@ -839,6 +1058,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun reconcileRemindersWithCalls(mergedByKey: Map<String, TrackedEntry>) {
+        var changed = false
+        val toRemove = mutableListOf<String>()
+        val toUpdate = mutableListOf<FollowUpReminder>()
+
+        for ((key, reminder) in remindersMap) {
+            val entry = mergedByKey[key] ?: continue
+            if (entry.lastTimestamp >= reminder.dueTimestamp) {
+                changed = true
+                when (reminder.repeatMode) {
+                    RepeatMode.NONE -> toRemove.add(key)
+                    RepeatMode.DAILY -> {
+                        val nextDue = reminder.dueTimestamp + TimeUnit.DAYS.toMillis(1)
+                        toUpdate.add(reminder.copy(dueTimestamp = nextDue))
+                    }
+                    RepeatMode.WEEKLY -> {
+                        val nextDue = reminder.dueTimestamp + TimeUnit.DAYS.toMillis(7)
+                        toUpdate.add(reminder.copy(dueTimestamp = nextDue))
+                    }
+                }
+            }
+        }
+
+        if (changed) {
+            toRemove.forEach { remindersMap.remove(it) }
+            toUpdate.forEach { remindersMap[it.phoneKey] = it }
+            saveRemindersMap()
+        }
+    }
+
     private fun syncAndLoadData() {
         lifecycleScope.launch {
             try {
@@ -863,7 +1112,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         } else {
                             existing.copy(
-                                name = sysEntry.name ?: existing.name
+                                name = existing.name ?: sysEntry.name
                             )
                         }
 
@@ -884,6 +1133,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     saveArchiveMap(mergedByKey)
+                    reconcileRemindersWithCalls(mergedByKey)
 
                     mergedByKey.values.map { entry ->
                         val days = TimeUnit.MILLISECONDS.toDays((now - entry.lastTimestamp).coerceAtLeast(0L))
@@ -894,6 +1144,7 @@ class MainActivity : AppCompatActivity() {
                 allTrackedEntries = allEntries
                 val notesCount = allEntries.count { it.note.isNotBlank() }
                 btnNotes.text = if (notesCount > 0) "الملاحظات ($notesCount)" else "الملاحظات"
+                updateRemindersButtonBadge()
                 renderFilteredList()
             } catch (e: Exception) {
                 Log.e("CallTracker", "خطأ أثناء تحميل البيانات", e)
@@ -926,7 +1177,6 @@ class MainActivity : AppCompatActivity() {
         val builder = SpannableStringBuilder()
 
         if (isNotesView && item.note.isNotBlank()) {
-            // 1) الملاحظة أولاً بخط واضح وجميل
             val noteFirst = "ملاحظة: ${item.note}"
             val noteStart = builder.length
             builder.append(noteFirst)
@@ -934,7 +1184,6 @@ class MainActivity : AppCompatActivity() {
             builder.setSpan(ForegroundColorSpan(noteColor), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             builder.setSpan(RelativeSizeSpan(1.15f), noteStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
-            // 2) الاسم ونوع المكالمة في سطر واضح ومرتب
             val nameLine = "\n$header"
             val nameStart = builder.length
             builder.append(nameLine)
@@ -942,7 +1191,6 @@ class MainActivity : AppCompatActivity() {
             builder.setSpan(ForegroundColorSpan(titleColor), nameStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             builder.setSpan(RelativeSizeSpan(0.92f), nameStart, builder.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
-            // 3) باقي البيانات بخط صغير
             val detailsLine = "\n$details"
             val detailsStart = builder.length
             builder.append(detailsLine)
@@ -977,6 +1225,86 @@ class MainActivity : AppCompatActivity() {
     private fun renderFilteredList() {
         val notesCount = allTrackedEntries.count { it.note.isNotBlank() }
         btnNotes.text = if (notesCount > 0) "الملاحظات ($notesCount)" else "الملاحظات"
+        updateRemindersButtonBadge()
+
+        if (currentFilterMode == FilterMode.REMINDERS_LIST) {
+            val now = System.currentTimeMillis()
+            val list = getDueOrTodayReminders()
+                .filter { r ->
+                    if (searchQuery.isBlank()) true
+                    else {
+                        val q = searchQuery.lowercase(Locale.getDefault())
+                        r.name?.lowercase(Locale.getDefault())?.contains(q) == true ||
+                            r.phoneNumber.contains(q)
+                    }
+                }
+            val overdueCount = list.count { it.dueTimestamp <= now }
+            tvFilterStatus.text = "التواصل المطلوب اليوم/الفائت (${list.size}) • فائتة: $overdueCount"
+
+            val overdueColor = Color.parseColor("#EF5350")
+            val upcomingColor = if (isDarkMode) Color.parseColor("#E0E0E0") else Color.parseColor("#111111")
+
+            val rows: List<CharSequence> = if (list.isEmpty()) {
+                listOf("لا توجد مواعيد تواصل مستحقة اليوم.")
+            } else {
+                list.map { r ->
+                    val title = r.name?.takeIf { it.isNotBlank() } ?: r.phoneNumber
+                    val isOverdue = r.dueTimestamp <= now
+                    val statusTag = if (isOverdue) "فائتة" else "اليوم"
+                    val sb = SpannableStringBuilder()
+                    val s1 = "$title • $statusTag (${r.repeatMode.label})"
+                    sb.append(s1)
+                    sb.setSpan(StyleSpan(Typeface.BOLD), 0, s1.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(
+                        ForegroundColorSpan(if (isOverdue) overdueColor else upcomingColor),
+                        0,
+                        s1.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    val s2 = "\nالموعد: ${formatArabicDayDateAndTime(r.dueTimestamp)} • ${r.phoneNumber}"
+                    val start2 = sb.length
+                    sb.append(s2)
+                    sb.setSpan(RelativeSizeSpan(0.82f), start2, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    SpannableString(sb)
+                }
+            }
+
+            lvCalls.adapter = object : ArrayAdapter<CharSequence>(this, android.R.layout.simple_list_item_1, rows) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val view = super.getView(position, convertView, parent)
+                    val tv = view.findViewById<TextView>(android.R.id.text1)
+                    tv.textSize = 15f
+                    tv.setLineSpacing(6f, 1.05f)
+                    tv.setPadding(22, 18, 22, 18)
+                    return view
+                }
+            }
+
+            if (list.isNotEmpty()) {
+                lvCalls.setOnItemClickListener { _, _, position, _ ->
+                    if (position in list.indices) {
+                        val r = list[position]
+                        val target = allTrackedEntries.firstOrNull { normalizePhoneKey(it.phoneNumber) == r.phoneKey }
+                            ?: TrackedEntry(r.phoneNumber, r.name, "تذكير", "REMINDER", r.dueTimestamp, 0L)
+                        AlertDialog.Builder(this)
+                            .setTitle(r.name?.takeIf { it.isNotBlank() } ?: r.phoneNumber)
+                            .setMessage("الموعد: ${formatArabicDayDateAndTime(r.dueTimestamp)}\nالتكرار: ${r.repeatMode.label}")
+                            .setPositiveButton("اتصال") { _, _ -> onCallClick(FollowUpContact(r.phoneNumber, r.name, "REMINDER", r.dueTimestamp)) }
+                            .setNegativeButton("حذف التذكير") { _, _ ->
+                                remindersMap.remove(r.phoneKey)
+                                saveRemindersMap()
+                                updateRemindersButtonBadge()
+                                renderFilteredList()
+                            }
+                            .setNeutralButton("تعديل") { _, _ -> showScheduleReminderDialog(target) }
+                            .show()
+                    }
+                }
+            } else {
+                lvCalls.setOnItemClickListener(null)
+            }
+            return
+        }
 
         val modeFiltered: List<TrackedEntry> = when (currentFilterMode) {
             FilterMode.NOTES_ONLY -> {
@@ -1054,6 +1382,8 @@ class MainActivity : AppCompatActivity() {
                 tvFilterStatus.text = "من ${formatDateKey(startMillis)} إلى ${formatDateKey(endMillis)} (${list.size})"
                 list
             }
+
+            FilterMode.REMINDERS_LIST -> emptyList()
         }
 
         val displayed = modeFiltered.filter { matchesSearchQuery(it) }
@@ -1236,8 +1566,16 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("واتساب") { _, _ ->
                 onWhatsAppClick(contact)
             }
-            .setNeutralButton("ملاحظة") { _, _ ->
-                showEditNoteDialog(item)
+            .setNeutralButton("ملاحظة / تذكير") { _, _ ->
+                AlertDialog.Builder(this)
+                    .setTitle(displayName)
+                    .setItems(arrayOf("إضافة أو تعديل ملاحظة", "جدولة / إلغاء تذكير")) { _, which ->
+                        when (which) {
+                            0 -> showEditNoteDialog(item)
+                            1 -> showScheduleReminderDialog(item)
+                        }
+                    }
+                    .show()
             }
             .show()
     }
@@ -1264,8 +1602,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun onWhatsAppClick(contact: FollowUpContact) {
-        val namePart = contact.name?.takeIf { it.isNotBlank() } ?: ""
-        val message = "مرحباً $namePart، حاولت الاتصال بك بخصوص المتابعة."
-        ActionHelper.openWhatsApp(this, contact.phoneNumber, message)
+        ActionHelper.openWhatsApp(this, contact.phoneNumber, "")
     }
 }
