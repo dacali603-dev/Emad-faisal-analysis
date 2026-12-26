@@ -58,7 +58,6 @@ class MainActivity : AppCompatActivity() {
 
     private val inactiveDaysThreshold = 6L
     private val archiveSplitDays = 120L
-    private val maxContactLookupsPerSync = 120
 
     private val archivePrefsName = "call_tracker_archive_prefs"
     private val archiveKey = "tracked_calls_json"
@@ -118,7 +117,7 @@ class MainActivity : AppCompatActivity() {
     private var remindersMap: MutableMap<String, FollowUpReminder> = mutableMapOf()
     private var ignoredPhonesSet: MutableSet<String> = mutableSetOf()
     private var permanentlyIgnoredPhonesSet: MutableSet<String> = mutableSetOf()
-    private val contactCache: MutableMap<String, String?> = mutableMapOf()
+    private var contactsNameByKey: Map<String, String> = emptyMap()
 
     private var isDarkMode = false
 
@@ -618,7 +617,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showScheduleReminderDialog(item: TrackedEntry) {
         val cal = Calendar.getInstance()
-        val displayName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+        val displayName = resolveDisplayName(item)
         val dayOptions = arrayOf(
             "اليوم", "غدًا", "السبت القادم", "الأحد القادم",
             "الإثنين القادم", "الثلاثاء القادم", "الأربعاء القادم",
@@ -681,7 +680,7 @@ class MainActivity : AppCompatActivity() {
             .setItems(modes) { _, which ->
                 val repeat = RepeatMode.entries[which]
                 val key = normalizePhoneKey(item.phoneNumber)
-                remindersMap[key] = FollowUpReminder(key, item.phoneNumber, item.name, dueTimestamp, repeat)
+                remindersMap[key] = FollowUpReminder(key, item.phoneNumber, resolveDisplayName(item), dueTimestamp, repeat)
                 saveRemindersMap()
                 updateRemindersButtonBadge()
                 Toast.makeText(this, "تم حفظ التذكير", Toast.LENGTH_SHORT).show()
@@ -951,6 +950,13 @@ class MainActivity : AppCompatActivity() {
         return if (digits.length > 9) digits.takeLast(9) else digits
     }
 
+    private fun resolveDisplayName(item: TrackedEntry): String {
+        val key = normalizePhoneKey(item.phoneNumber)
+        return contactsNameByKey[key]?.takeIf { it.isNotBlank() }
+            ?: item.name?.takeIf { it.isNotBlank() && normalizePhoneKey(it) != key }
+            ?: item.phoneNumber
+    }
+
     private fun formatDateKey(timestamp: Long): String = try {
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(timestamp))
     } catch (_: Exception) { "" }
@@ -959,9 +965,13 @@ class MainActivity : AppCompatActivity() {
         SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(timestamp))
     } catch (_: Exception) { "" }
 
-    private fun formatArabicDayDateAndTime(timestamp: Long): String = try {
+    private fun formatDayOnly(timestamp: Long): String = try {
         val cal = Calendar.getInstance().apply { timeInMillis = timestamp }
-        val dayName = dayLabelForCalendarDay(cal.get(Calendar.DAY_OF_WEEK))
+        dayLabelForCalendarDay(cal.get(Calendar.DAY_OF_WEEK))
+    } catch (_: Exception) { "" }
+
+    private fun formatArabicDayDateAndTime(timestamp: Long): String = try {
+        val dayName = formatDayOnly(timestamp)
         "$dayName ${formatDateKey(timestamp)} • ${formatTimeOnly(timestamp)}"
     } catch (_: Exception) { formatDateKey(timestamp) }
 
@@ -1057,11 +1067,47 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadAllContactsNamesMap(): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return map
+        }
+        try {
+            contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    val num = if (numIdx >= 0) cursor.getString(numIdx) else null
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim() else null
+                    if (num.isNullOrBlank() || name.isNullOrBlank()) continue
+                    val key = normalizePhoneKey(num)
+                    if (key.isNotBlank() && !map.containsKey(key)) {
+                        map[key] = name
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("CallTracker", "خطأ في تحميل جهات الاتصال", e)
+        }
+        return map
+    }
+
     private fun syncAndLoadData() {
         lifecycleScope.launch {
             try {
                 val allEntries = withContext(Dispatchers.IO) {
                     val now = System.currentTimeMillis()
+                    contactsNameByKey = loadAllContactsNamesMap()
+
                     val dao = try {
                         AppDatabase.getInstance(this@MainActivity).followUpDao()
                     } catch (_: Exception) { null }
@@ -1072,16 +1118,20 @@ class MainActivity : AppCompatActivity() {
                     for ((key, sysEntry) in latestFromSystem) {
                         if (isPhoneIgnored(key)) continue
                         val existing = mergedByKey[key]
+                        val resolvedName = contactsNameByKey[key]
+                            ?: sysEntry.name
+                            ?: existing?.name
+
                         val newestEntry = if (existing == null || sysEntry.lastTimestamp >= existing.lastTimestamp) {
                             sysEntry.copy(
-                                name = sysEntry.name ?: existing?.name,
+                                name = resolvedName,
                                 firstTimestamp = minOf(sysEntry.firstTimestamp, existing?.firstTimestamp ?: sysEntry.firstTimestamp),
                                 callsCount = maxOf(sysEntry.callsCount, existing?.callsCount ?: 0),
                                 totalDurationSeconds = maxOf(sysEntry.totalDurationSeconds, existing?.totalDurationSeconds ?: 0L),
                                 note = existing?.note.orEmpty()
                             )
                         } else {
-                            existing.copy(name = sysEntry.name ?: existing.name)
+                            existing.copy(name = resolvedName)
                         }
                         mergedByKey[key] = newestEntry
                         try {
@@ -1096,6 +1146,14 @@ class MainActivity : AppCompatActivity() {
                         } catch (_: Exception) {}
                     }
 
+                    // تحديث الأسماء المحفوظة في الأرشيف إذا أصبحت معروفة في جهات الاتصال
+                    for ((key, entry) in mergedByKey.toMap()) {
+                        val contactName = contactsNameByKey[key]
+                        if (!contactName.isNullOrBlank() && entry.name != contactName) {
+                            mergedByKey[key] = entry.copy(name = contactName)
+                        }
+                    }
+
                     saveArchiveMap(mergedByKey)
                     reconcileRemindersWithCalls(mergedByKey)
 
@@ -1103,7 +1161,8 @@ class MainActivity : AppCompatActivity() {
                         .filter { !isPhoneIgnored(normalizePhoneKey(it.phoneNumber)) }
                         .map { entry ->
                             val days = TimeUnit.MILLISECONDS.toDays((now - entry.lastTimestamp).coerceAtLeast(0L))
-                            entry.copy(daysAgo = days)
+                            val resolved = contactsNameByKey[normalizePhoneKey(entry.phoneNumber)] ?: entry.name
+                            entry.copy(name = resolved, daysAgo = days)
                         }
                 }
 
@@ -1132,20 +1191,22 @@ class MainActivity : AppCompatActivity() {
         if (searchQuery.isBlank()) return true
         val q = searchQuery.lowercase(Locale.getDefault())
         val nq = normalizePhoneKey(searchQuery)
-        return entry.name?.lowercase(Locale.getDefault())?.contains(q) == true ||
+        val display = resolveDisplayName(entry).lowercase(Locale.getDefault())
+        return display.contains(q) ||
             entry.phoneNumber.contains(q) ||
             (nq.isNotBlank() && normalizePhoneKey(entry.phoneNumber).contains(nq)) ||
             entry.note.lowercase(Locale.getDefault()).contains(q)
     }
 
     private fun buildStyledRowText(item: TrackedEntry, isNotesView: Boolean, isInactiveView: Boolean): SpannableString {
-        val displayTitle = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+        val displayTitle = resolveDisplayName(item)
         val minutes = item.totalDurationSeconds / 60L
         val statsLine = "${item.callArrow} ${item.callsCount} مكالمة • ${minutes} د • ${formatTimeOnly(item.lastTimestamp)}"
+        val lastDayName = formatDayOnly(item.lastTimestamp)
         val rangeLine = if (isInactiveView) {
-            "من ${formatDateKey(item.firstTimestamp)} إلى ${formatDateKey(item.lastTimestamp)} (${item.callsCount} مرة) | منذ ${item.daysAgo}ي"
+            "من ${formatDateKey(item.firstTimestamp)} إلى ${formatDateKey(item.lastTimestamp)} (${item.callsCount} مرة) | منذ ${item.daysAgo}ي ($lastDayName)"
         } else {
-            "${item.phoneNumber} | منذ ${item.daysAgo}ي (${formatArabicDayDateAndTime(item.lastTimestamp)})"
+            "${item.phoneNumber} | منذ ${item.daysAgo}ي ($lastDayName • ${formatDateKey(item.lastTimestamp)})"
         }
 
         val titleColor = if (isDarkMode) Color.WHITE else Color.parseColor("#111111")
@@ -1209,7 +1270,7 @@ class MainActivity : AppCompatActivity() {
                 listOf("لا توجد مواعيد تواصل مستحقة اليوم.")
             } else {
                 list.map { r ->
-                    val title = r.name?.takeIf { it.isNotBlank() } ?: r.phoneNumber
+                    val title = contactsNameByKey[r.phoneKey] ?: r.name?.takeIf { it.isNotBlank() } ?: r.phoneNumber
                     val isOverdue = r.dueTimestamp <= now
                     val sb = SpannableStringBuilder()
                     val s1 = "$title • ${if (isOverdue) "فائتة" else "اليوم"} (${r.repeatMode.label})"
@@ -1312,7 +1373,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun scanLatestFromSystemLog(existingArchive: Map<String, TrackedEntry>): Map<String, TrackedEntry> {
         val map = mutableMapOf<String, TrackedEntry>()
-        var lookupsUsed = 0
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
             return map
@@ -1361,11 +1421,7 @@ class MainActivity : AppCompatActivity() {
                     val cachedName = if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } else null
                     val prev = map[key]
                     if (prev == null) {
-                        val liveName = if (lookupsUsed < maxContactLookupsPerSync) {
-                            lookupsUsed++
-                            lookupContactNameWithInternationalFallback(cleanNum)
-                        } else null
-                        val resolvedName = liveName ?: cachedName ?: existingArchive[key]?.name
+                        val resolvedName = contactsNameByKey[key] ?: cachedName ?: existingArchive[key]?.name
                         map[key] = TrackedEntry(
                             phoneNumber = cleanNum,
                             name = resolvedName,
@@ -1394,44 +1450,14 @@ class MainActivity : AppCompatActivity() {
         return map
     }
 
-    private fun lookupContactNameWithInternationalFallback(phoneNumber: String): String? {
-        val normKey = normalizePhoneKey(phoneNumber)
-        if (contactCache.containsKey(normKey)) return contactCache[normKey]
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            return null
-        }
-        val candidates = listOfNotNull(
-            phoneNumber,
-            if (normKey.isNotBlank()) "0$normKey" else null,
-            if (normKey.isNotBlank()) "+967$normKey" else null
-        ).distinct()
-
-        for (candidate in candidates) {
-            try {
-                val uri = ContactsContract.PhoneLookup.CONTENT_FILTER_URI.buildUpon()
-                    .appendPath(Uri.encode(candidate))
-                    .build()
-                val found = contentResolver.query(
-                    uri,
-                    arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
-                    null, null, null
-                )?.use { if (it.moveToFirst()) it.getString(0)?.takeIf { n -> n.isNotBlank() } else null }
-                if (found != null) {
-                    contactCache[normKey] = found
-                    return found
-                }
-            } catch (_: Exception) {}
-        }
-        contactCache[normKey] = null
-        return null
-    }
-
     private fun showActionDialog(item: TrackedEntry) {
-        val displayName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+        val displayName = resolveDisplayName(item)
         val minutes = item.totalDurationSeconds / 60L
+        val lastDayName = formatDayOnly(item.lastTimestamp)
         val msg = buildString {
             append("الرقم: ${item.phoneNumber}\n")
             append("الإجمالي: ${item.callsCount} مكالمة • ${minutes} دقيقة (${item.callArrow} ${item.callTypeLabel})\n")
+            append("آخر اتصال: منذ ${item.daysAgo}ي ($lastDayName)\n")
             append("الفترة: من ${formatDateKey(item.firstTimestamp)} إلى ${formatDateKey(item.lastTimestamp)}")
             if (item.note.isNotBlank()) append("\nملاحظة: ${item.note}")
         }
@@ -1440,10 +1466,10 @@ class MainActivity : AppCompatActivity() {
             .setTitle(displayName)
             .setMessage(msg)
             .setPositiveButton("اتصال") { _, _ ->
-                onCallClick(FollowUpContact(item.phoneNumber, item.name, item.statusCode, item.lastTimestamp))
+                onCallClick(FollowUpContact(item.phoneNumber, displayName, item.statusCode, item.lastTimestamp))
             }
             .setNegativeButton("واتساب") { _, _ ->
-                onWhatsAppClick(FollowUpContact(item.phoneNumber, item.name, item.statusCode, item.lastTimestamp))
+                onWhatsAppClick(FollowUpContact(item.phoneNumber, displayName, item.statusCode, item.lastTimestamp))
             }
             .setNeutralButton("خيارات") { _, _ ->
                 AlertDialog.Builder(this)
@@ -1475,7 +1501,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(40, 24, 40, 24)
         }
         AlertDialog.Builder(this)
-            .setTitle("ملاحظة: ${item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber}")
+            .setTitle("ملاحظة: ${resolveDisplayName(item)}")
             .setView(input)
             .setPositiveButton("حفظ") { _, _ -> updateNoteForNumber(item.phoneNumber, input.text.toString()) }
             .setNegativeButton("إلغاء", null)
