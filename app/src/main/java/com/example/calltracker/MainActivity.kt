@@ -483,7 +483,15 @@ class MainActivity : AppCompatActivity() {
                     map.remove(key)
                     saveArchiveMap(map)
                     try {
-                        AppDatabase.getInstance(this@MainActivity).followUpDao().deleteContact(item.phoneNumber)
+                        val dao = AppDatabase.getInstance(this@MainActivity).followUpDao()
+                        dao.upsertContact(
+                            FollowUpContact(
+                                phoneNumber = item.phoneNumber,
+                                name = item.name,
+                                status = "DELETED_PERMANENT",
+                                lastCallTimestamp = 0L
+                            )
+                        )
                     } catch (_: Exception) {}
                     withContext(Dispatchers.Main) {
                         Toast.makeText(this@MainActivity, "تم الشطب النهائي", Toast.LENGTH_SHORT).show()
