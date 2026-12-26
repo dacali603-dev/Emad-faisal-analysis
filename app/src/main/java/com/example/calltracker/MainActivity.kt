@@ -66,6 +66,7 @@ class MainActivity : AppCompatActivity() {
     private val remindersKey = "reminders_json"
     private val ignoredPrefsName = "call_tracker_ignored_prefs"
     private val ignoredKey = "ignored_phones_json"
+    private val permanentIgnoredKey = "permanently_ignored_phones_json"
     private val settingsPrefsName = "call_tracker_settings_prefs"
     private val darkModeKey = "is_dark_mode"
     private val backupFileName = "call_tracker_backup.json"
@@ -75,7 +76,6 @@ class MainActivity : AppCompatActivity() {
         DAY_OF_WEEK,
         SPECIFIC_DATE,
         OLD_ARCHIVE_120_PLUS,
-        DAYS_GREATER_THAN,
         DAYS_BETWEEN,
         DATE_RANGE,
         NOTES_ONLY,
@@ -117,6 +117,7 @@ class MainActivity : AppCompatActivity() {
     private var allTrackedEntries: List<TrackedEntry> = emptyList()
     private var remindersMap: MutableMap<String, FollowUpReminder> = mutableMapOf()
     private var ignoredPhonesSet: MutableSet<String> = mutableSetOf()
+    private var permanentlyIgnoredPhonesSet: MutableSet<String> = mutableSetOf()
     private val contactCache: MutableMap<String, String?> = mutableMapOf()
 
     private var isDarkMode = false
@@ -168,7 +169,9 @@ class MainActivity : AppCompatActivity() {
             .getBoolean(darkModeKey, false)
 
         remindersMap = loadRemindersMap()
-        ignoredPhonesSet = loadIgnoredPhonesSet()
+        val (tempIgnored, permIgnored) = loadIgnoredPhonesSets()
+        ignoredPhonesSet = tempIgnored
+        permanentlyIgnoredPhonesSet = permIgnored
 
         lvCalls = findViewById(R.id.lvCalls)
         rootLayout = (lvCalls.parent as? ViewGroup) ?: (findViewById(android.R.id.content) as ViewGroup)
@@ -223,7 +226,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnAll = Button(this).apply {
-            text = "+6 أيام"
+            text = "المنقطعة"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = 3
@@ -340,7 +343,7 @@ class MainActivity : AppCompatActivity() {
         row2.addView(btnBackup)
 
         tvFilterStatus = TextView(this).apply {
-            text = "عرض: المنقطعة أكثر من $inactiveDaysThreshold أيام"
+            text = "عرض: المنقطعة منذ $inactiveDaysThreshold أيام"
             textSize = 13f
             setPadding(4, 8, 4, 4)
         }
@@ -382,7 +385,6 @@ class MainActivity : AppCompatActivity() {
             "فرز: الأكثر تواصلًا (عدد المكالمات + الدقائق)",
             "فرز: الأحدث تاريخًا",
             "فرز: الأطول انقطاعًا",
-            "فلترة: أيام أكبر من عدد محدد",
             "فلترة: أيام بين فترة وفترة",
             "فلترة: من تاريخ إلى تاريخ",
             "فلترة: يوم واحد محدد"
@@ -403,64 +405,110 @@ class MainActivity : AppCompatActivity() {
                         currentSortMode = SortMode.LONGEST_INACTIVE
                         renderFilteredList()
                     }
-                    3 -> showGreaterThanDaysDialog()
-                    4 -> showBetweenDaysDialog()
-                    5 -> pickDateRangeStart()
-                    6 -> showSpecificDatePickerDialog()
+                    3 -> showBetweenDaysDialog()
+                    4 -> pickDateRangeStart()
+                    5 -> showSpecificDatePickerDialog()
                 }
             }
             .setNegativeButton("إغلاق", null)
             .show()
     }
 
-    private fun loadIgnoredPhonesSet(): MutableSet<String> {
-        val set = mutableSetOf<String>()
+    private fun loadIgnoredPhonesSets(): Pair<MutableSet<String>, MutableSet<String>> {
+        val tempSet = mutableSetOf<String>()
+        val permSet = mutableSetOf<String>()
         try {
-            val raw = getSharedPreferences(ignoredPrefsName, Context.MODE_PRIVATE)
-                .getString(ignoredKey, null) ?: return set
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val k = normalizePhoneKey(arr.optString(i, ""))
-                if (k.isNotBlank()) set.add(k)
+            val prefs = getSharedPreferences(ignoredPrefsName, Context.MODE_PRIVATE)
+            val rawTemp = prefs.getString(ignoredKey, null)
+            if (!rawTemp.isNullOrBlank()) {
+                val arr = JSONArray(rawTemp)
+                for (i in 0 until arr.length()) {
+                    val k = normalizePhoneKey(arr.optString(i, ""))
+                    if (k.isNotBlank()) tempSet.add(k)
+                }
+            }
+            val rawPerm = prefs.getString(permanentIgnoredKey, null)
+            if (!rawPerm.isNullOrBlank()) {
+                val arr = JSONArray(rawPerm)
+                for (i in 0 until arr.length()) {
+                    val k = normalizePhoneKey(arr.optString(i, ""))
+                    if (k.isNotBlank()) permSet.add(k)
+                }
             }
         } catch (e: Exception) {
             Log.e("CallTracker", "خطأ في تحميل الأرقام المشطوبة", e)
         }
-        return set
+        return tempSet to permSet
     }
 
-    private fun saveIgnoredPhonesSet() {
-        val arr = JSONArray()
-        ignoredPhonesSet.forEach { arr.put(it) }
+    private fun saveIgnoredPhonesSets() {
+        val tempArr = JSONArray().apply { ignoredPhonesSet.forEach { put(it) } }
+        val permArr = JSONArray().apply { permanentlyIgnoredPhonesSet.forEach { put(it) } }
         getSharedPreferences(ignoredPrefsName, Context.MODE_PRIVATE)
             .edit()
-            .putString(ignoredKey, arr.toString())
+            .putString(ignoredKey, tempArr.toString())
+            .putString(permanentIgnoredKey, permArr.toString())
             .apply()
     }
 
-    private fun ignorePhoneNumber(phoneNumber: String) {
+    private fun isPhoneIgnored(key: String): Boolean =
+        key in ignoredPhonesSet || key in permanentlyIgnoredPhonesSet
+
+    private fun ignorePhoneNumberTemporarily(phoneNumber: String) {
         val key = normalizePhoneKey(phoneNumber)
         if (key.isBlank()) return
         ignoredPhonesSet.add(key)
-        saveIgnoredPhonesSet()
-        Toast.makeText(this, "تم شطب الرقم من القوائم", Toast.LENGTH_SHORT).show()
+        saveIgnoredPhonesSets()
+        Toast.makeText(this, "تم شطب الرقم مؤقتًا", Toast.LENGTH_SHORT).show()
         renderFilteredList()
+    }
+
+    private fun ignorePhoneNumberPermanently(item: TrackedEntry) {
+        val display = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
+        AlertDialog.Builder(this)
+            .setTitle("شطب نهائي")
+            .setMessage("هل تريد شطب ($display) نهائيًا وحذف سجله وتذكيره من التطبيق؟ لا يمكن استعادته من القائمة.")
+            .setPositiveButton("شطب نهائي") { _, _ ->
+                val key = normalizePhoneKey(item.phoneNumber)
+                if (key.isBlank()) return@setPositiveButton
+                permanentlyIgnoredPhonesSet.add(key)
+                ignoredPhonesSet.remove(key)
+                remindersMap.remove(key)
+                saveIgnoredPhonesSets()
+                saveRemindersMap()
+                updateRemindersButtonBadge()
+
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val map = loadArchiveMap()
+                    map.remove(key)
+                    saveArchiveMap(map)
+                    try {
+                        AppDatabase.getInstance(this@MainActivity).followUpDao().deleteContact(item.phoneNumber)
+                    } catch (_: Exception) {}
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MainActivity, "تم الشطب النهائي", Toast.LENGTH_SHORT).show()
+                        syncAndLoadData()
+                    }
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
     }
 
     private fun showIgnoredPhonesDialog() {
         val items = ignoredPhonesSet.toList().sorted()
         if (items.isEmpty()) {
-            Toast.makeText(this, "لا توجد أرقام مشطوبة", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "لا توجد أرقام مشطوبة مؤقتًا (المشطوبة نهائيًا لا تُستعاد)", Toast.LENGTH_LONG).show()
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("الأرقام المشطوبة (${items.size}) - اضغط للاستعادة")
+            .setTitle("الأرقام المشطوبة مؤقتًا (${items.size}) - اضغط للاستعادة")
             .setItems(items.toTypedArray()) { _, which ->
                 val key = items[which]
                 ignoredPhonesSet.remove(key)
-                saveIgnoredPhonesSet()
+                saveIgnoredPhonesSets()
                 Toast.makeText(this, "تمت استعادة الرقم", Toast.LENGTH_SHORT).show()
-                renderFilteredList()
+                syncAndLoadData()
             }
             .setNegativeButton("إغلاق", null)
             .show()
@@ -470,7 +518,8 @@ class MainActivity : AppCompatActivity() {
         val options = arrayOf(
             "حفظ نسخة احتياطية في التنزيلات",
             "استيراد نسخة احتياطية",
-            "عرض الأرقام المشطوبة (${ignoredPhonesSet.size})"
+            "عرض الأرقام المشطوبة مؤقتًا (${ignoredPhonesSet.size})",
+            "عدد المشطوبة نهائيًا: ${permanentlyIgnoredPhonesSet.size}"
         )
         AlertDialog.Builder(this)
             .setTitle("النسخ الاحتياطي والأرقام المشطوبة")
@@ -485,19 +534,17 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun endOfTodayMillis(): Long {
-        return Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 23)
-            set(Calendar.MINUTE, 59)
-            set(Calendar.SECOND, 59)
-            set(Calendar.MILLISECOND, 999)
-        }.timeInMillis
-    }
+    private fun endOfTodayMillis(): Long = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 23)
+        set(Calendar.MINUTE, 59)
+        set(Calendar.SECOND, 59)
+        set(Calendar.MILLISECOND, 999)
+    }.timeInMillis
 
     private fun getDueOrTodayReminders(): List<FollowUpReminder> {
         val endOfToday = endOfTodayMillis()
         return remindersMap.values
-            .filter { it.phoneKey !in ignoredPhonesSet && it.dueTimestamp <= endOfToday }
+            .filter { !isPhoneIgnored(it.phoneKey) && it.dueTimestamp <= endOfToday }
             .sortedBy { it.dueTimestamp }
     }
 
@@ -547,18 +594,15 @@ class MainActivity : AppCompatActivity() {
         try {
             val root = JSONObject()
             for ((k, r) in remindersMap) {
-                val obj = JSONObject().apply {
+                root.put(k, JSONObject().apply {
                     put("phoneNumber", r.phoneNumber)
                     put("name", r.name ?: "")
                     put("dueTimestamp", r.dueTimestamp)
                     put("repeatMode", r.repeatMode.name)
-                }
-                root.put(k, obj)
+                })
             }
             getSharedPreferences(remindersPrefsName, Context.MODE_PRIVATE)
-                .edit()
-                .putString(remindersKey, root.toString())
-                .apply()
+                .edit().putString(remindersKey, root.toString()).apply()
         } catch (e: Exception) {
             Log.e("CallTracker", "خطأ في حفظ التذكيرات", e)
         }
@@ -567,13 +611,11 @@ class MainActivity : AppCompatActivity() {
     private fun showScheduleReminderDialog(item: TrackedEntry) {
         val cal = Calendar.getInstance()
         val displayName = item.name?.takeIf { it.isNotBlank() } ?: item.phoneNumber
-
         val dayOptions = arrayOf(
             "اليوم", "غدًا", "السبت القادم", "الأحد القادم",
             "الإثنين القادم", "الثلاثاء القادم", "الأربعاء القادم",
             "الخميس القادم", "الجمعة القادم"
         )
-
         var chosenDayOffset = 0
         var chosenTargetCalDay: Int? = null
 
@@ -583,10 +625,7 @@ class MainActivity : AppCompatActivity() {
                 chosenDayOffset = 0
                 chosenTargetCalDay = when (which) {
                     0 -> null
-                    1 -> {
-                        chosenDayOffset = 1
-                        null
-                    }
+                    1 -> { chosenDayOffset = 1; null }
                     2 -> Calendar.SATURDAY
                     3 -> Calendar.SUNDAY
                     4 -> Calendar.MONDAY
@@ -598,28 +637,22 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .setPositiveButton("اختيار الوقت") { _, _ ->
-                TimePickerDialog(
-                    this,
-                    { _, hourOfDay, minute ->
-                        val dueCal = Calendar.getInstance().apply {
-                            if (chosenTargetCalDay != null) {
-                                while (get(Calendar.DAY_OF_WEEK) != chosenTargetCalDay) {
-                                    add(Calendar.DAY_OF_YEAR, 1)
-                                }
-                            } else {
-                                add(Calendar.DAY_OF_YEAR, chosenDayOffset)
+                TimePickerDialog(this, { _, hourOfDay, minute ->
+                    val dueCal = Calendar.getInstance().apply {
+                        if (chosenTargetCalDay != null) {
+                            while (get(Calendar.DAY_OF_WEEK) != chosenTargetCalDay) {
+                                add(Calendar.DAY_OF_YEAR, 1)
                             }
-                            set(Calendar.HOUR_OF_DAY, hourOfDay)
-                            set(Calendar.MINUTE, minute)
-                            set(Calendar.SECOND, 0)
-                            set(Calendar.MILLISECOND, 0)
+                        } else {
+                            add(Calendar.DAY_OF_YEAR, chosenDayOffset)
                         }
-                        showRepeatModeDialog(item, dueCal.timeInMillis)
-                    },
-                    cal.get(Calendar.HOUR_OF_DAY),
-                    cal.get(Calendar.MINUTE),
-                    false
-                ).show()
+                        set(Calendar.HOUR_OF_DAY, hourOfDay)
+                        set(Calendar.MINUTE, minute)
+                        set(Calendar.SECOND, 0)
+                        set(Calendar.MILLISECOND, 0)
+                    }
+                    showRepeatModeDialog(item, dueCal.timeInMillis)
+                }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), false).show()
             }
             .setNeutralButton("إلغاء التذكير") { _, _ ->
                 val key = normalizePhoneKey(item.phoneNumber)
@@ -658,8 +691,8 @@ class MainActivity : AppCompatActivity() {
                 val root = JSONObject().apply {
                     put("exportedAt", System.currentTimeMillis())
                     put("recordsCount", dataMap.size)
-                    put("ignoredCount", ignoredPhonesSet.size)
                     put("ignored", JSONArray(ignoredPhonesSet.toList()))
+                    put("permanentIgnored", JSONArray(permanentlyIgnoredPhonesSet.toList()))
                     put("records", if (!rawJson.isNullOrBlank()) JSONObject(rawJson) else JSONObject())
                 }
                 val jsonBytes = root.toString(2).toByteArray(Charsets.UTF_8)
@@ -691,9 +724,6 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 Log.e("CallTracker", "خطأ في التصدير", e)
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, "تعذر الحفظ", Toast.LENGTH_SHORT).show()
-                }
             }
         }
     }
@@ -706,14 +736,22 @@ class MainActivity : AppCompatActivity() {
                 } ?: return@launch
 
                 val root = JSONObject(contentText)
-                val ignoredArr = root.optJSONArray("ignored")
-                if (ignoredArr != null) {
-                    for (i in 0 until ignoredArr.length()) {
-                        val k = normalizePhoneKey(ignoredArr.optString(i, ""))
-                        if (k.isNotBlank()) ignoredPhonesSet.add(k)
+                root.optJSONArray("ignored")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val k = normalizePhoneKey(arr.optString(i, ""))
+                        if (k.isNotBlank() && k !in permanentlyIgnoredPhonesSet) ignoredPhonesSet.add(k)
                     }
-                    saveIgnoredPhonesSet()
                 }
+                root.optJSONArray("permanentIgnored")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val k = normalizePhoneKey(arr.optString(i, ""))
+                        if (k.isNotBlank()) {
+                            permanentlyIgnoredPhonesSet.add(k)
+                            ignoredPhonesSet.remove(k)
+                        }
+                    }
+                }
+                saveIgnoredPhonesSets()
 
                 val recordsObj = root.optJSONObject("records") ?: root
                 val currentMap = loadArchiveMap()
@@ -725,6 +763,7 @@ class MainActivity : AppCompatActivity() {
                     val ts = obj.optLong("lastTimestamp", 0L)
                     if (phone.isBlank() || ts <= 0L) continue
                     val key = normalizePhoneKey(phone).ifBlank { rawKey }
+                    if (isPhoneIgnored(key)) continue
                     val existing = currentMap[key]
                     currentMap[key] = TrackedEntry(
                         phoneNumber = phone,
@@ -751,35 +790,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showGreaterThanDaysDialog() {
-        val input = EditText(this).apply {
-            hint = "مثال: 6 أو 15"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setPadding(40, 24, 40, 24)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("الأيام أكبر من")
-            .setView(input)
-            .setPositiveButton("تطبيق") { _, _ ->
-                val value = input.text.toString().trim().toLongOrNull()
-                if (value != null && value >= 0L) {
-                    resetCustomFilters()
-                    minDaysFilter = value
-                    currentFilterMode = FilterMode.DAYS_GREATER_THAN
-                    renderFilteredList()
-                }
-            }
-            .setNegativeButton("إلغاء", null)
-            .show()
-    }
-
     private fun showBetweenDaysDialog() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 24, 40, 12)
         }
         val etFrom = EditText(this).apply {
-            hint = "من يوم (مثال: 7)"
+            hint = "من يوم (مثال: 6)"
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
         }
         val etTo = EditText(this).apply {
@@ -917,7 +934,6 @@ class MainActivity : AppCompatActivity() {
     private fun normalizePhoneKey(raw: String): String {
         var digits = raw.replace(Regex("[^0-9]"), "")
         if (digits.startsWith("00")) digits = digits.drop(2)
-        // إزالة مفاتيح شائعة مثل 967 (اليمن) أو 966 أو 20 إذا كان الرقم أطول من 9 أرقام
         for (prefix in listOf("967", "966", "971", "20")) {
             if (digits.startsWith(prefix) && digits.length - prefix.length >= 7) {
                 digits = digits.drop(prefix.length)
@@ -1046,6 +1062,7 @@ class MainActivity : AppCompatActivity() {
                     val latestFromSystem = scanLatestFromSystemLog(mergedByKey)
 
                     for ((key, sysEntry) in latestFromSystem) {
+                        if (isPhoneIgnored(key)) continue
                         val existing = mergedByKey[key]
                         val newestEntry = if (existing == null || sysEntry.lastTimestamp >= existing.lastTimestamp) {
                             sysEntry.copy(
@@ -1075,7 +1092,7 @@ class MainActivity : AppCompatActivity() {
                     reconcileRemindersWithCalls(mergedByKey)
 
                     mergedByKey.values
-                        .filter { normalizePhoneKey(it.phoneNumber) !in ignoredPhonesSet }
+                        .filter { !isPhoneIgnored(normalizePhoneKey(it.phoneNumber)) }
                         .map { entry ->
                             val days = TimeUnit.MILLISECONDS.toDays((now - entry.lastTimestamp).coerceAtLeast(0L))
                             entry.copy(daysAgo = days)
@@ -1137,8 +1154,7 @@ class MainActivity : AppCompatActivity() {
             sb.setSpan(RelativeSizeSpan(1.15f), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
             val st = sb.length
-            val sTitle = "\n$displayTitle • $statsLine"
-            sb.append(sTitle)
+            sb.append("\n$displayTitle • $statsLine")
             sb.setSpan(StyleSpan(Typeface.BOLD), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.setSpan(ForegroundColorSpan(titleColor), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.setSpan(RelativeSizeSpan(0.9f), st, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1221,8 +1237,8 @@ class MainActivity : AppCompatActivity() {
                 l
             }
             FilterMode.ALL_INACTIVE -> {
-                val l = allTrackedEntries.filter { it.daysAgo > inactiveDaysThreshold && it.daysAgo <= archiveSplitDays }
-                tvFilterStatus.text = "منقطعة +${inactiveDaysThreshold} أيام (${l.size}) • ${currentSortMode.label}"
+                val l = allTrackedEntries.filter { it.daysAgo >= inactiveDaysThreshold && it.daysAgo <= archiveSplitDays }
+                tvFilterStatus.text = "المنقطعة منذ ${inactiveDaysThreshold} أيام (${l.size}) • ${currentSortMode.label}"
                 l
             }
             FilterMode.OLD_ARCHIVE_120_PLUS -> {
@@ -1242,12 +1258,6 @@ class MainActivity : AppCompatActivity() {
                 val key = selectedSpecificDateKey.orEmpty()
                 val l = allTrackedEntries.filter { formatDateKey(it.lastTimestamp) == key }
                 tvFilterStatus.text = "تاريخ $key (${l.size})"
-                l
-            }
-            FilterMode.DAYS_GREATER_THAN -> {
-                val minVal = minDaysFilter ?: 0L
-                val l = allTrackedEntries.filter { it.daysAgo > minVal }
-                tvFilterStatus.text = "أكبر من $minVal يوم (${l.size})"
                 l
             }
             FilterMode.DAYS_BETWEEN -> {
@@ -1329,7 +1339,7 @@ class MainActivity : AppCompatActivity() {
 
                     val cleanNum = rawNum.trim().replace(Regex("\\s+"), "")
                     val key = normalizePhoneKey(cleanNum)
-                    if (key.isBlank() || key in ignoredPhonesSet) continue
+                    if (key.isBlank() || isPhoneIgnored(key)) continue
 
                     val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else -1
                     val duration = if (durIdx >= 0) cursor.getLong(durIdx).coerceAtLeast(0L) else 0L
@@ -1430,11 +1440,19 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("خيارات") { _, _ ->
                 AlertDialog.Builder(this)
                     .setTitle(displayName)
-                    .setItems(arrayOf("ملاحظة", "تذكير", "شطب الرقم (غير مرغوب)")) { _, which ->
+                    .setItems(
+                        arrayOf(
+                            "ملاحظة",
+                            "تذكير",
+                            "شطب مؤقت (قابل للاستعادة)",
+                            "شطب نهائي"
+                        )
+                    ) { _, which ->
                         when (which) {
                             0 -> showEditNoteDialog(item)
                             1 -> showScheduleReminderDialog(item)
-                            2 -> ignorePhoneNumber(item.phoneNumber)
+                            2 -> ignorePhoneNumberTemporarily(item.phoneNumber)
+                            3 -> ignorePhoneNumberPermanently(item)
                         }
                     }
                     .show()
