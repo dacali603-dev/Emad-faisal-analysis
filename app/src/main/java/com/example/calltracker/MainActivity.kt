@@ -181,6 +181,7 @@ class MainActivity : AppCompatActivity() {
     private var onImagePickedCallback: ((Uri) -> Unit)? = null
     private var selectedNoteTopicFilter: String? = null
     private val expandedTopicKeys = mutableSetOf<String>()
+    private var hasInitializedExpandedTopics = false
 
     private var isDarkMode = false
 
@@ -306,8 +307,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== عرض الصورة بملء الشاشة ====================
-
     private fun showFullScreenImageDialog(uri: Uri) {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -332,8 +331,6 @@ class MainActivity : AppCompatActivity() {
         iv.setOnClickListener { dlg.dismiss() }
         dlg.show()
     }
-
-    // ==================== الملاحظات داخل واجهة التطبيق ====================
 
     private fun showSaveNoteDialog(
         initialTopic: String = "",
@@ -426,25 +423,16 @@ class MainActivity : AppCompatActivity() {
         box.addView(etPhone)
         box.addView(etBody)
 
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 18, 0, 0)
-        }
         val btnSave = Button(this).apply {
             text = "حفظ"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 18 }
             setBackgroundColor(colorAccent())
             setTextColor(Color.WHITE)
         }
-        val btnResend = Button(this).apply {
-            text = "إعادة إرسال"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 8 }
-            setBackgroundColor(Color.parseColor("#15803D"))
-            setTextColor(Color.WHITE)
-        }
-        row.addView(btnSave)
-        row.addView(btnResend)
-        box.addView(row)
+        box.addView(btnSave)
         scroll.addView(box)
 
         val dlg = AlertDialog.Builder(this)
@@ -453,7 +441,7 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("إغلاق", null)
             .create()
 
-        fun saveNote(): Pair<String, ExtraNote> {
+        btnSave.setOnClickListener {
             val topic = etTopic.text.toString().trim().ifBlank { "عام" }
             val person = etPerson.text.toString().trim().ifBlank { "بدون اسم" }
             val phone = etPhone.text.toString().trim()
@@ -483,69 +471,10 @@ class MainActivity : AppCompatActivity() {
             pendingSharedImageUri = null
             currentFilterMode = FilterMode.NOTES_ONLY
             renderFilteredList()
-            return groupKey to note
-        }
-
-        btnSave.setOnClickListener {
-            saveNote()
             Toast.makeText(this, "تم الحفظ", Toast.LENGTH_SHORT).show()
             dlg.dismiss()
         }
-        btnResend.setOnClickListener {
-            val (_, note) = saveNote()
-            dlg.dismiss()
-            showResendChannelDialog(listOf(note))
-        }
         dlg.show()
-    }
-
-    private fun showResendChannelDialog(notesToSend: List<ExtraNote>) {
-        if (notesToSend.isEmpty()) return
-        val first = notesToSend.first()
-        val messageBody = notesToSend.joinToString("\n\n") { n ->
-            if (n.body.isNotBlank()) n.body.trim() else n.title.trim()
-        }.trim()
-
-        val channels = arrayOf("واتساب", "رسالة نصية (SMS)")
-        AlertDialog.Builder(this)
-            .setTitle("إعادة إرسال بيان الرسالة")
-            .setItems(channels) { _, which ->
-                if (which == 0) {
-                    if (!first.imageUri.isNullOrBlank()) {
-                        shareNoteWithImage(messageBody, Uri.parse(first.imageUri), "com.whatsapp")
-                    } else if (first.phoneNumber.isNotBlank()) {
-                        ActionHelper.openWhatsApp(this, first.phoneNumber, messageBody)
-                    } else {
-                        shareTextOnly(messageBody, "com.whatsapp")
-                    }
-                } else {
-                    val smsIntent = Intent(Intent.ACTION_SENDTO).apply {
-                        data = Uri.parse("smsto:${first.phoneNumber}")
-                        putExtra("sms_body", messageBody)
-                    }
-                    try {
-                        startActivity(smsIntent)
-                    } catch (_: Exception) {
-                        shareTextOnly(messageBody, null)
-                    }
-                }
-            }
-            .setNegativeButton("إلغاء", null)
-            .show()
-    }
-
-    private fun showSelectNotesToResendDialog(topic: String, notes: List<ExtraNote>) {
-        val labels = notes.map { "${it.personName}: ${it.body.ifBlank { it.title }.take(40)}" }.toTypedArray()
-        val checked = BooleanArray(notes.size) { true }
-        AlertDialog.Builder(this)
-            .setTitle("اختر الملاحظات لإرسالها ($topic)")
-            .setMultiChoiceItems(labels, checked) { _, i, isChecked -> checked[i] = isChecked }
-            .setPositiveButton("متابعة") { _, _ ->
-                val chosen = notes.filterIndexed { i, _ -> checked[i] }
-                if (chosen.isNotEmpty()) showResendChannelDialog(chosen)
-            }
-            .setNegativeButton("إلغاء", null)
-            .show()
     }
 
     private fun loadImageIntoView(imageView: ImageView, uri: Uri) {
@@ -583,6 +512,11 @@ class MainActivity : AppCompatActivity() {
             }
             .sortedBy { it.second.first().title.lowercase(Locale.getDefault()) }
 
+        if (!hasInitializedExpandedTopics && topicEntries.isNotEmpty()) {
+            expandedTopicKeys.add(topicEntries.first().first)
+            hasInitializedExpandedTopics = true
+        }
+
         val filterBanner = if (selectedNoteTopicFilter != null) " • العنوان: $selectedNoteTopicFilter" else ""
         tvFilterStatus.text = "الملاحظات مرتبة حسب الاسم الرئيسي (${topicEntries.size})$filterBanner"
 
@@ -593,32 +527,17 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(colorBg())
         }
 
-        val actionBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val btnNewNote = Button(this).apply {
             text = "+ ملاحظة جديدة"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 6 }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             setBackgroundColor(colorBtnBg())
             setTextColor(colorText())
             setOnClickListener { showSaveNoteDialog(initialTopic = selectedNoteTopicFilter.orEmpty()) }
         }
-        val btnClearFilter = Button(this).apply {
-            text = if (selectedNoteTopicFilter != null) "كل الأسماء" else "إعادة إرسال"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 6 }
-            setBackgroundColor(colorBtnBg())
-            setTextColor(colorText())
-            setOnClickListener {
-                if (selectedNoteTopicFilter != null) {
-                    selectedNoteTopicFilter = null
-                    renderFilteredList()
-                } else {
-                    val all = extraNotesMap.values.flatten()
-                    if (all.isNotEmpty()) showSelectNotesToResendDialog("الكل", all)
-                }
-            }
-        }
-        actionBar.addView(btnNewNote)
-        actionBar.addView(btnClearFilter)
-        container.addView(actionBar)
+        container.addView(btnNewNote)
 
         val filteredTopics = if (selectedNoteTopicFilter != null) {
             topicEntries.filter { it.second.first().title == selectedNoteTopicFilter }
@@ -628,7 +547,7 @@ class MainActivity : AppCompatActivity() {
 
         for ((groupKey, notes) in filteredTopics) {
             val topicTitle = notes.first().title
-            val isExpanded = groupKey in expandedTopicKeys || filteredTopics.size == 1
+            val isExpanded = groupKey in expandedTopicKeys
 
             val folderBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -640,36 +559,23 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = 12 }
             }
 
-            val headerRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
             val tvTopic = TextView(this).apply {
                 val arrow = if (isExpanded) "▾" else "▸"
                 text = "$arrow $topicTitle (${notes.size})"
                 textSize = 18f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(colorText())
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
                 setOnClickListener {
                     if (groupKey in expandedTopicKeys) expandedTopicKeys.remove(groupKey)
                     else expandedTopicKeys.add(groupKey)
                     renderFilteredList()
                 }
             }
-            val btnSendTopic = Button(this).apply {
-                text = "إرسال"
-                textSize = 12f
-                setBackgroundColor(colorAccent())
-                setTextColor(Color.WHITE)
-                setOnClickListener {
-                    if (notes.size == 1) showResendChannelDialog(notes)
-                    else showSelectNotesToResendDialog(topicTitle, notes)
-                }
-            }
-            headerRow.addView(tvTopic)
-            headerRow.addView(btnSendTopic)
-            folderBox.addView(headerRow)
+            folderBox.addView(tvTopic)
 
             if (isExpanded) {
                 for (note in notes) {
@@ -684,10 +590,9 @@ class MainActivity : AppCompatActivity() {
                         setOnClickListener {
                             AlertDialog.Builder(this@MainActivity)
                                 .setTitle("${note.personName} — ${note.title}")
-                                .setItems(arrayOf("إعادة إرسال", "تعديل", "حذف")) { _, w ->
+                                .setItems(arrayOf("تعديل", "حذف")) { _, w ->
                                     when (w) {
-                                        0 -> showResendChannelDialog(listOf(note))
-                                        1 -> showSaveNoteDialog(
+                                        0 -> showSaveNoteDialog(
                                             note.title,
                                             note.personName,
                                             note.phoneNumber,
@@ -696,7 +601,7 @@ class MainActivity : AppCompatActivity() {
                                             note.id,
                                             groupKey
                                         )
-                                        2 -> {
+                                        1 -> {
                                             extraNotesMap[groupKey]?.removeAll { it.id == note.id }
                                             if (extraNotesMap[groupKey]?.isEmpty() == true) extraNotesMap.remove(groupKey)
                                             saveExtraNotesMap()
@@ -777,8 +682,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== يوم أسبوع + رسالة المتصلين بالترتيب ====================
-
     private fun computeWeekdayBreakdown(calDay: Int): Map<String, CallBreakdown> {
         val detailsByKey = mutableMapOf<String, MutableList<CallLogDetail>>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
@@ -842,7 +745,7 @@ class MainActivity : AppCompatActivity() {
             append("اتصل بك يوم $dayLabel (مرتبة حسب الوقت):\n")
             ordered.forEachIndexed { idx, (item, b) ->
                 val name = resolveDisplayName(item)
-                append("${idx + 1}. $name — ${formatTimeOnly(b.lastTimestamp)} (↗${b.outgoingCount} ↙${b.incomingCount} ⤫${b.missedCount})\n")
+                append("${idx + 1}. $name — ${formatArabicDayDateAndTime(b.lastTimestamp)} (↗${b.outgoingCount} ↙${b.incomingCount} ⤫${b.missedCount})\n")
             }
         }.trim()
     }
@@ -854,7 +757,7 @@ class MainActivity : AppCompatActivity() {
             append("آخر اتصال: ${formatArabicDayDateAndTime(b.lastTimestamp)}\n")
             append("عدد الاتصالات: ${b.details.size} (↗${b.outgoingCount}  ↙${b.incomingCount}  ⤫${b.missedCount})\n\n")
             b.details.forEach { d ->
-                append("${d.arrow} ${d.typeLabel} • ${formatDateKey(d.timestamp)} • ${formatTimeOnly(d.timestamp)} • ${d.durationSec / 60L} د (${d.durationSec % 60L} ث)\n")
+                append("${d.arrow} ${d.typeLabel} • ${formatArabicDayDateAndTime(d.timestamp)} • ${d.durationSec / 60L} د (${d.durationSec % 60L} ث)\n")
             }
         }.trim()
 
@@ -870,8 +773,6 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("خيارات") { _, _ -> showActionDialog(item) }
             .show()
     }
-
-    // ==================== عرض القائمة الرئيسية ====================
 
     private fun renderFilteredList() {
         val totalNotes = extraNotesMap.values.sumOf { it.size }
@@ -960,9 +861,9 @@ class MainActivity : AppCompatActivity() {
                     val b = map[normalizePhoneKey(item.phoneNumber)]!!
                     val name = resolveDisplayName(item)
                     val totalCalls = b.details.size
-                    val lastInfo = "آخر اتصال: ${formatTimeOnly(b.lastTimestamp)} • عدد الاتصالات: $totalCalls"
+                    val lastInfo = "آخر اتصال: ${formatArabicDayDateAndTime(b.lastTimestamp)} • عدد الاتصالات: $totalCalls"
                     val arrows = "↗${b.outgoingCount}  ↙${b.incomingCount}  ⤫${b.missedCount}"
-                    val notesCount = item.note.isNotBlank().let { if (it) 1 else 0 } + notesForPhoneKey(normalizePhoneKey(item.phoneNumber)).size
+                    val notesCount = (if (item.note.isNotBlank()) 1 else 0) + notesForPhoneKey(normalizePhoneKey(item.phoneNumber)).size
                     SpannableStringBuilder().apply {
                         append(name)
                         setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1078,8 +979,6 @@ class MainActivity : AppCompatActivity() {
         }.let(::SpannableString)
     }
 
-    // ==================== الشطب التلقائي للتذكيرات عند الاتصال أو الاستلام ====================
-
     private fun autoClearCompletedRemindersFromCallLog() {
         if (remindersMap.isEmpty()) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return
@@ -1121,8 +1020,6 @@ class MainActivity : AppCompatActivity() {
         }
         if (changed) saveRemindersMap()
     }
-
-    // ==================== الدوال المساعدة والمزامنة ====================
 
     private fun setupControlsAboveList() {
         val parent = lvCalls.parent as? ViewGroup ?: return
@@ -1330,30 +1227,6 @@ class MainActivity : AppCompatActivity() {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_TEXT, text)
             }, "مشاركة"))
-        }
-    }
-
-    private fun shareNoteWithImage(text: String, rawUri: Uri, targetPackage: String?) {
-        try {
-            val contentUri = if (rawUri.scheme == "file") {
-                FileProvider.getUriForFile(this, "$packageName.fileprovider", File(rawUri.path ?: return))
-            } else {
-                rawUri
-            }
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/*"
-                putExtra(Intent.EXTRA_STREAM, contentUri)
-                putExtra(Intent.EXTRA_TEXT, text)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                if (targetPackage != null) setPackage(targetPackage)
-            }
-            try {
-                startActivity(intent)
-            } catch (_: Exception) {
-                startActivity(Intent.createChooser(intent, "مشاركة"))
-            }
-        } catch (_: Exception) {
-            shareTextOnly(text, null)
         }
     }
 
