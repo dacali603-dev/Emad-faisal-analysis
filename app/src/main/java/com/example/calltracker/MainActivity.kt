@@ -3,6 +3,8 @@ package com.example.calltracker
 import android.Manifest
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -120,13 +122,21 @@ class MainActivity : AppCompatActivity() {
         val updatedAt: Long = System.currentTimeMillis()
     )
 
+    private data class CallLogDetail(
+        val typeLabel: String,
+        val arrow: String,
+        val timestamp: Long,
+        val durationSec: Long
+    )
+
     private data class CallBreakdown(
         val outgoingCount: Int,
         val outgoingDurationSec: Long,
         val incomingCount: Int,
         val incomingDurationSec: Long,
         val missedCount: Int,
-        val lastTimestamp: Long
+        val lastTimestamp: Long,
+        val details: List<CallLogDetail>
     )
 
     private data class ContactItem(val name: String, val phone: String)
@@ -170,6 +180,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingSharedImageUri: Uri? = null
     private var onImagePickedCallback: ((Uri) -> Unit)? = null
     private var selectedNoteTopicFilter: String? = null
+    private val expandedTopicKeys = mutableSetOf<String>()
 
     private var isDarkMode = false
 
@@ -206,9 +217,7 @@ class MainActivity : AppCompatActivity() {
     private val importBackupLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri != null) {
-            importBackupFromUri(uri)
-        }
+        if (uri != null) importBackupFromUri(uri)
     }
 
     private val pickNoteImageLauncher = registerForActivityResult(
@@ -228,13 +237,13 @@ class MainActivity : AppCompatActivity() {
     private fun colorSubText() = if (isDarkMode) Color.parseColor("#9CA3AF") else Color.parseColor("#4B5563")
     private fun colorAccent() = if (isDarkMode) Color.parseColor("#60A5FA") else Color.parseColor("#1D4ED8")
     private fun colorBtnBg() = if (isDarkMode) Color.parseColor("#262626") else Color.parseColor("#E5E7EB")
+    private fun colorOverdueRed() = if (isDarkMode) Color.parseColor("#EF4444") else Color.parseColor("#B91C1C")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        isDarkMode = getSharedPreferences(settingsPrefsName, Context.MODE_PRIVATE)
-            .getBoolean(darkModeKey, false)
+        isDarkMode = getSharedPreferences(settingsPrefsName, Context.MODE_PRIVATE).getBoolean(darkModeKey, false)
         remindersMap = loadRemindersMap()
         extraNotesMap = loadExtraNotesMap()
         val (tempIgnored, permIgnored) = loadIgnoredPhonesSets()
@@ -286,9 +295,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun copySharedImageToCache(sourceUri: Uri): Uri? {
         return try {
-            val dir = File(cacheDir, "shared_notes").apply {
-                if (!exists()) mkdirs()
-            }
+            val dir = File(cacheDir, "shared_notes").apply { if (!exists()) mkdirs() }
             val outFile = File(dir, "note_${System.currentTimeMillis()}.jpg")
             contentResolver.openInputStream(sourceUri)?.use { input ->
                 FileOutputStream(outFile).use { output -> input.copyTo(output) }
@@ -298,6 +305,35 @@ class MainActivity : AppCompatActivity() {
             null
         }
     }
+
+    // ==================== عرض الصورة بملء الشاشة ====================
+
+    private fun showFullScreenImageDialog(uri: Uri) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            gravity = Gravity.CENTER
+            setPadding(16, 24, 16, 24)
+        }
+        val iv = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        loadImageIntoView(iv, uri)
+        container.addView(iv)
+
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+            .setView(container)
+            .create()
+        iv.setOnClickListener { dlg.dismiss() }
+        dlg.show()
+    }
+
+    // ==================== الملاحظات داخل واجهة التطبيق ====================
 
     private fun showSaveNoteDialog(
         initialTopic: String = "",
@@ -321,7 +357,10 @@ class MainActivity : AppCompatActivity() {
             maxHeight = 420
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = if (currentImageUri != null) View.VISIBLE else View.GONE
-            currentImageUri?.let { loadImageIntoView(this, it) }
+            currentImageUri?.let { uri ->
+                loadImageIntoView(this, uri)
+                setOnClickListener { showFullScreenImageDialog(uri) }
+            }
         }
 
         val btnPickImg = Button(this).apply {
@@ -333,6 +372,7 @@ class MainActivity : AppCompatActivity() {
                     currentImageUri = uri
                     ivPreview.visibility = View.VISIBLE
                     loadImageIntoView(ivPreview, uri)
+                    ivPreview.setOnClickListener { showFullScreenImageDialog(uri) }
                 }
                 pickNoteImageLauncher.launch("image/*")
             }
@@ -392,17 +432,13 @@ class MainActivity : AppCompatActivity() {
         }
         val btnSave = Button(this).apply {
             text = "حفظ"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 8
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 }
             setBackgroundColor(colorAccent())
             setTextColor(Color.WHITE)
         }
         val btnResend = Button(this).apply {
             text = "إعادة إرسال"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 8
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 8 }
             setBackgroundColor(Color.parseColor("#15803D"))
             setTextColor(Color.WHITE)
         }
@@ -427,9 +463,7 @@ class MainActivity : AppCompatActivity() {
 
             if (editingGroupKey != null && editingNoteId != null) {
                 extraNotesMap[editingGroupKey]?.removeAll { it.id == editingNoteId }
-                if (extraNotesMap[editingGroupKey]?.isEmpty() == true) {
-                    extraNotesMap.remove(editingGroupKey)
-                }
+                if (extraNotesMap[editingGroupKey]?.isEmpty() == true) extraNotesMap.remove(editingGroupKey)
             }
 
             val note = ExtraNote(
@@ -443,6 +477,7 @@ class MainActivity : AppCompatActivity() {
                 updatedAt = now
             )
             extraNotesMap.getOrPut(groupKey) { mutableListOf() }.add(0, note)
+            expandedTopicKeys.add(groupKey)
             saveExtraNotesMap()
             pendingSharedText = null
             pendingSharedImageUri = null
@@ -528,6 +563,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun notesForPhoneKey(phoneKey: String): List<ExtraNote> {
+        return extraNotesMap.values.flatten().filter { n ->
+            n.phoneNumber.isNotBlank() && normalizePhoneKey(n.phoneNumber) == phoneKey
+        }
+    }
+
     private fun renderNotesInMainList() {
         val topicEntries = extraNotesMap.entries
             .filter { it.value.isNotEmpty() }
@@ -540,10 +581,10 @@ class MainActivity : AppCompatActivity() {
                         it.body.contains(searchQuery, true)
                 }
             }
-            .sortedBy { it.second.first().title }
+            .sortedBy { it.second.first().title.lowercase(Locale.getDefault()) }
 
         val filterBanner = if (selectedNoteTopicFilter != null) " • العنوان: $selectedNoteTopicFilter" else ""
-        tvFilterStatus.text = "الملاحظات حسب العنوان الرئيسي (${topicEntries.size})$filterBanner"
+        tvFilterStatus.text = "الملاحظات مرتبة حسب الاسم الرئيسي (${topicEntries.size})$filterBanner"
 
         val scroll = ScrollView(this).apply { setBackgroundColor(colorBg()) }
         val container = LinearLayout(this).apply {
@@ -555,18 +596,14 @@ class MainActivity : AppCompatActivity() {
         val actionBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val btnNewNote = Button(this).apply {
             text = "+ ملاحظة جديدة"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 6
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 6 }
             setBackgroundColor(colorBtnBg())
             setTextColor(colorText())
             setOnClickListener { showSaveNoteDialog(initialTopic = selectedNoteTopicFilter.orEmpty()) }
         }
         val btnClearFilter = Button(this).apply {
-            text = if (selectedNoteTopicFilter != null) "كل العناوين" else "إعادة إرسال"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 6
-            }
+            text = if (selectedNoteTopicFilter != null) "كل الأسماء" else "إعادة إرسال"
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 6 }
             setBackgroundColor(colorBtnBg())
             setTextColor(colorText())
             setOnClickListener {
@@ -591,6 +628,8 @@ class MainActivity : AppCompatActivity() {
 
         for ((groupKey, notes) in filteredTopics) {
             val topicTitle = notes.first().title
+            val isExpanded = groupKey in expandedTopicKeys || filteredTopics.size == 1
+
             val folderBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(colorFolderBg())
@@ -598,7 +637,7 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = 14 }
+                ).apply { topMargin = 12 }
             }
 
             val headerRow = LinearLayout(this).apply {
@@ -606,13 +645,15 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             val tvTopic = TextView(this).apply {
-                text = "📁 $topicTitle (${notes.size})"
+                val arrow = if (isExpanded) "▾" else "▸"
+                text = "$arrow $topicTitle (${notes.size})"
                 textSize = 18f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(colorText())
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
-                    selectedNoteTopicFilter = if (selectedNoteTopicFilter == topicTitle) null else topicTitle
+                    if (groupKey in expandedTopicKeys) expandedTopicKeys.remove(groupKey)
+                    else expandedTopicKeys.add(groupKey)
                     renderFilteredList()
                 }
             }
@@ -630,82 +671,84 @@ class MainActivity : AppCompatActivity() {
             headerRow.addView(btnSendTopic)
             folderBox.addView(headerRow)
 
-            for (note in notes) {
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setBackgroundColor(colorCard())
-                    setPadding(16, 12, 16, 12)
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = 8 }
-                    setOnClickListener {
-                        AlertDialog.Builder(this@MainActivity)
-                            .setTitle("${note.personName} — ${note.title}")
-                            .setItems(arrayOf("إعادة إرسال", "تعديل", "حذف")) { _, w ->
-                                when (w) {
-                                    0 -> showResendChannelDialog(listOf(note))
-                                    1 -> showSaveNoteDialog(
-                                        note.title,
-                                        note.personName,
-                                        note.phoneNumber,
-                                        note.body,
-                                        note.imageUri?.let(Uri::parse),
-                                        note.id,
-                                        groupKey
-                                    )
-                                    2 -> {
-                                        extraNotesMap[groupKey]?.removeAll { it.id == note.id }
-                                        if (extraNotesMap[groupKey]?.isEmpty() == true) {
-                                            extraNotesMap.remove(groupKey)
-                                        }
-                                        saveExtraNotesMap()
-                                        renderFilteredList()
-                                    }
-                                }
-                            }
-                            .show()
-                    }
-                }
-
-                val tvPerson = TextView(this).apply {
-                    text = note.personName
-                    textSize = 16f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(colorText())
-                }
-                card.addView(tvPerson)
-
-                if (note.body.isNotBlank()) {
-                    val tvBody = TextView(this).apply {
-                        text = note.body
-                        textSize = 13.5f
-                        setTextColor(colorText())
-                    }
-                    card.addView(tvBody)
-                }
-
-                if (!note.imageUri.isNullOrBlank()) {
-                    val iv = ImageView(this).apply {
-                        adjustViewBounds = true
-                        maxHeight = 460
-                        scaleType = ImageView.ScaleType.FIT_CENTER
+            if (isExpanded) {
+                for (note in notes) {
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setBackgroundColor(colorCard())
+                        setPadding(16, 12, 16, 12)
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT
                         ).apply { topMargin = 8 }
+                        setOnClickListener {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("${note.personName} — ${note.title}")
+                                .setItems(arrayOf("إعادة إرسال", "تعديل", "حذف")) { _, w ->
+                                    when (w) {
+                                        0 -> showResendChannelDialog(listOf(note))
+                                        1 -> showSaveNoteDialog(
+                                            note.title,
+                                            note.personName,
+                                            note.phoneNumber,
+                                            note.body,
+                                            note.imageUri?.let(Uri::parse),
+                                            note.id,
+                                            groupKey
+                                        )
+                                        2 -> {
+                                            extraNotesMap[groupKey]?.removeAll { it.id == note.id }
+                                            if (extraNotesMap[groupKey]?.isEmpty() == true) extraNotesMap.remove(groupKey)
+                                            saveExtraNotesMap()
+                                            renderFilteredList()
+                                        }
+                                    }
+                                }
+                                .show()
+                        }
                     }
-                    loadImageIntoView(iv, Uri.parse(note.imageUri))
-                    card.addView(iv)
-                }
 
-                val tvDate = TextView(this).apply {
-                    text = formatArabicDayDateAndTime(note.createdAt)
-                    textSize = 11.5f
-                    setTextColor(colorSubText())
+                    val tvPerson = TextView(this).apply {
+                        text = note.personName
+                        textSize = 16f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(colorText())
+                    }
+                    card.addView(tvPerson)
+
+                    if (note.body.isNotBlank()) {
+                        val tvBody = TextView(this).apply {
+                            text = note.body
+                            textSize = 13.5f
+                            setTextColor(colorText())
+                        }
+                        card.addView(tvBody)
+                    }
+
+                    if (!note.imageUri.isNullOrBlank()) {
+                        val imgUri = Uri.parse(note.imageUri)
+                        val iv = ImageView(this).apply {
+                            adjustViewBounds = true
+                            maxHeight = 460
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = 8 }
+                            setOnClickListener { showFullScreenImageDialog(imgUri) }
+                        }
+                        loadImageIntoView(iv, imgUri)
+                        card.addView(iv)
+                    }
+
+                    val tvDate = TextView(this).apply {
+                        text = formatArabicDayDateAndTime(note.createdAt)
+                        textSize = 11.5f
+                        setTextColor(colorSubText())
+                    }
+                    card.addView(tvDate)
+                    folderBox.addView(card)
                 }
-                card.addView(tvDate)
-                folderBox.addView(card)
             }
             container.addView(folderBox)
         }
@@ -734,10 +777,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ==================== يوم أسبوع + رسالة المتصلين بالترتيب ====================
+
     private fun computeWeekdayBreakdown(calDay: Int): Map<String, CallBreakdown> {
-        val map = mutableMapOf<String, CallBreakdown>()
+        val detailsByKey = mutableMapOf<String, MutableList<CallLogDetail>>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
-            return map
+            return emptyMap()
         }
         val cal = Calendar.getInstance()
         contentResolver.query(
@@ -745,7 +790,7 @@ class MainActivity : AppCompatActivity() {
             arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION),
             null,
             null,
-            "${CallLog.Calls.DATE} DESC"
+            "${CallLog.Calls.DATE} ASC"
         )?.use { c ->
             val ni = c.getColumnIndex(CallLog.Calls.NUMBER)
             val ti = c.getColumnIndex(CallLog.Calls.TYPE)
@@ -761,37 +806,58 @@ class MainActivity : AppCompatActivity() {
                 if (key.isBlank() || isPhoneIgnored(key)) continue
                 val type = if (ti >= 0) c.getInt(ti) else -1
                 val dur = if (duri >= 0) c.getLong(duri).coerceAtLeast(0L) else 0L
-                val prev = map[key] ?: CallBreakdown(0, 0L, 0, 0L, 0, ts)
-                map[key] = when (type) {
-                    CallLog.Calls.OUTGOING_TYPE -> prev.copy(
-                        outgoingCount = prev.outgoingCount + 1,
-                        outgoingDurationSec = prev.outgoingDurationSec + dur,
-                        lastTimestamp = maxOf(prev.lastTimestamp, ts)
-                    )
-                    CallLog.Calls.INCOMING_TYPE -> prev.copy(
-                        incomingCount = prev.incomingCount + 1,
-                        incomingDurationSec = prev.incomingDurationSec + dur,
-                        lastTimestamp = maxOf(prev.lastTimestamp, ts)
-                    )
-                    CallLog.Calls.MISSED_TYPE -> prev.copy(
-                        missedCount = prev.missedCount + 1,
-                        lastTimestamp = maxOf(prev.lastTimestamp, ts)
-                    )
-                    else -> prev.copy(lastTimestamp = maxOf(prev.lastTimestamp, ts))
+                val (label, arrow) = when (type) {
+                    CallLog.Calls.OUTGOING_TYPE -> "صادرة" to "↗"
+                    CallLog.Calls.INCOMING_TYPE -> "مستلمة" to "↙"
+                    CallLog.Calls.MISSED_TYPE -> "فائتة" to "⤫"
+                    else -> "مكالمة" to "•"
                 }
+                detailsByKey.getOrPut(key) { mutableListOf() }.add(CallLogDetail(label, arrow, ts, dur))
             }
         }
-        return map
+
+        return detailsByKey.mapValues { (_, list) ->
+            val outList = list.filter { it.arrow == "↗" }
+            val inList = list.filter { it.arrow == "↙" }
+            val missList = list.filter { it.arrow == "⤫" }
+            CallBreakdown(
+                outgoingCount = outList.size,
+                outgoingDurationSec = outList.sumOf { it.durationSec },
+                incomingCount = inList.size,
+                incomingDurationSec = inList.sumOf { it.durationSec },
+                missedCount = missList.size,
+                lastTimestamp = list.maxOf { it.timestamp },
+                details = list.sortedByDescending { it.timestamp }
+            )
+        }
+    }
+
+    private fun buildWeekdaySummaryMessage(list: List<TrackedEntry>, map: Map<String, CallBreakdown>): String {
+        val dayLabel = selectedDayOfWeekLabel.orEmpty()
+        val ordered = list
+            .mapNotNull { item -> map[normalizePhoneKey(item.phoneNumber)]?.let { b -> item to b } }
+            .sortedBy { it.second.lastTimestamp }
+        if (ordered.isEmpty()) return "لا توجد اتصالات في يوم $dayLabel."
+        return buildString {
+            append("اتصل بك يوم $dayLabel (مرتبة حسب الوقت):\n")
+            ordered.forEachIndexed { idx, (item, b) ->
+                val name = resolveDisplayName(item)
+                append("${idx + 1}. $name — ${formatTimeOnly(b.lastTimestamp)} (↗${b.outgoingCount} ↙${b.incomingCount} ⤫${b.missedCount})\n")
+            }
+        }.trim()
     }
 
     private fun showWeekdayBreakdownDetails(item: TrackedEntry, b: CallBreakdown) {
         val name = resolveDisplayName(item)
         val details = buildString {
-            append("الرقم: ${item.phoneNumber}\n\n")
-            append("↗ صادرة: ${b.outgoingCount} • المدة: ${b.outgoingDurationSec / 60L} د • الوقت: ${formatTimeOnly(b.lastTimestamp)}\n")
-            append("↙ مستلمة: ${b.incomingCount} • المدة: ${b.incomingDurationSec / 60L} د • الوقت: ${formatTimeOnly(b.lastTimestamp)}\n")
-            append("⤫ فائتة: ${b.missedCount}")
-        }
+            append("الرقم: ${item.phoneNumber}\n")
+            append("آخر اتصال: ${formatArabicDayDateAndTime(b.lastTimestamp)}\n")
+            append("عدد الاتصالات: ${b.details.size} (↗${b.outgoingCount}  ↙${b.incomingCount}  ⤫${b.missedCount})\n\n")
+            b.details.forEach { d ->
+                append("${d.arrow} ${d.typeLabel} • ${formatDateKey(d.timestamp)} • ${formatTimeOnly(d.timestamp)} • ${d.durationSec / 60L} د (${d.durationSec % 60L} ث)\n")
+            }
+        }.trim()
+
         AlertDialog.Builder(this)
             .setTitle(name)
             .setMessage(details)
@@ -804,6 +870,8 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("خيارات") { _, _ -> showActionDialog(item) }
             .show()
     }
+
+    // ==================== عرض القائمة الرئيسية ====================
 
     private fun renderFilteredList() {
         val totalNotes = extraNotesMap.values.sumOf { it.size }
@@ -818,6 +886,7 @@ class MainActivity : AppCompatActivity() {
         restoreListViewIfNeeded()
 
         if (currentFilterMode == FilterMode.REMINDERS_LIST) {
+            val now = System.currentTimeMillis()
             val list = getDueOrTodayReminders().filter { r ->
                 searchQuery.isBlank() ||
                     r.name?.contains(searchQuery, true) == true ||
@@ -829,11 +898,15 @@ class MainActivity : AppCompatActivity() {
             } else {
                 list.map { r ->
                     val title = contactsNameByKey[r.phoneKey] ?: r.name?.takeIf { it.isNotBlank() } ?: r.phoneNumber
+                    val isOverdue = r.dueTimestamp <= now
+                    val statusTag = if (isOverdue) "انتهى الوقت — مطلوب الاتصال" else "موعد اليوم"
                     SpannableStringBuilder().apply {
                         append(title)
                         setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        setSpan(ForegroundColorSpan(if (isOverdue) colorOverdueRed() else colorText()), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         val s = length
-                        append("\n${formatArabicDayDateAndTime(r.dueTimestamp)} • ${r.phoneNumber}")
+                        append("\n$statusTag • ${formatArabicDayDateAndTime(r.dueTimestamp)} • ${r.phoneNumber}")
+                        setSpan(ForegroundColorSpan(if (isOverdue) colorOverdueRed() else colorSubText()), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         setSpan(RelativeSizeSpan(0.8f), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                 }
@@ -841,10 +914,10 @@ class MainActivity : AppCompatActivity() {
             lvCalls.adapter = object : ArrayAdapter<CharSequence>(this, android.R.layout.simple_list_item_1, rows) {
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                     val v = super.getView(position, convertView, parent)
-                    v.findViewById<TextView>(android.R.id.text1).apply {
-                        setTextColor(colorText())
-                        setPadding(22, 18, 22, 18)
-                    }
+                    val tv = v.findViewById<TextView>(android.R.id.text1)
+                    val isOverdue = position in list.indices && list[position].dueTimestamp <= now
+                    tv.setTextColor(if (isOverdue) colorOverdueRed() else colorText())
+                    tv.setPadding(22, 18, 22, 18)
                     return v
                 }
             }
@@ -865,22 +938,45 @@ class MainActivity : AppCompatActivity() {
                 .filter { map.containsKey(normalizePhoneKey(it.phoneNumber)) }
                 .distinctBy { normalizePhoneKey(it.phoneNumber) }
                 .filter(::matchesSearchQuery)
-            tvFilterStatus.text = "يوم ${selectedDayOfWeekLabel.orEmpty()} (${list.size})"
+                .sortedBy { map[normalizePhoneKey(it.phoneNumber)]?.lastTimestamp ?: 0L }
+
+            val summaryMsg = buildWeekdaySummaryMessage(list, map)
+            tvFilterStatus.text = "يوم ${selectedDayOfWeekLabel.orEmpty()} (${list.size}) — اضغط لنسخ/إرسال ملخص الأوقات"
+            tvFilterStatus.setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("weekday_summary", summaryMsg))
+                AlertDialog.Builder(this)
+                    .setTitle("ملخص المتصلين — ${selectedDayOfWeekLabel.orEmpty()}")
+                    .setMessage(summaryMsg)
+                    .setPositiveButton("مشاركة") { _, _ -> shareTextOnly(summaryMsg, null) }
+                    .setNegativeButton("تم النسخ", null)
+                    .show()
+            }
+
             val rows: List<CharSequence> = if (list.isEmpty()) {
                 listOf("لا توجد اتصالات في هذا اليوم.")
             } else {
                 list.map { item ->
                     val b = map[normalizePhoneKey(item.phoneNumber)]!!
                     val name = resolveDisplayName(item)
-                    val summary = "↗${b.outgoingCount}  ↙${b.incomingCount}  ⤫${b.missedCount}"
+                    val totalCalls = b.details.size
+                    val lastInfo = "آخر اتصال: ${formatTimeOnly(b.lastTimestamp)} • عدد الاتصالات: $totalCalls"
+                    val arrows = "↗${b.outgoingCount}  ↙${b.incomingCount}  ⤫${b.missedCount}"
+                    val notesCount = item.note.isNotBlank().let { if (it) 1 else 0 } + notesForPhoneKey(normalizePhoneKey(item.phoneNumber)).size
                     SpannableStringBuilder().apply {
                         append(name)
                         setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         setSpan(RelativeSizeSpan(1.2f), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         val s = length
-                        append("\n$summary")
+                        append("\n$lastInfo  ($arrows)")
                         setSpan(ForegroundColorSpan(colorAccent()), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        setSpan(RelativeSizeSpan(0.86f), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        setSpan(RelativeSizeSpan(0.84f), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        if (notesCount > 0) {
+                            val sn = length
+                            append("\nملاحظات: $notesCount")
+                            setSpan(ForegroundColorSpan(colorSubText()), sn, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            setSpan(RelativeSizeSpan(0.78f), sn, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
                     }
                 }
             }
@@ -903,6 +999,8 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+
+        tvFilterStatus.setOnClickListener(null)
 
         val isInactiveView = currentFilterMode == FilterMode.ALL_INACTIVE
         val modeFiltered = when (currentFilterMode) {
@@ -937,6 +1035,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildStyledRowText(item: TrackedEntry, isInactiveView: Boolean): SpannableString {
         val displayTitle = resolveDisplayName(item)
+        val key = normalizePhoneKey(item.phoneNumber)
         val minutes = item.totalDurationSeconds / 60L
         val statsLine = "${item.callArrow} ${item.callsCount} مكالمة • ${minutes} د • ${formatTimeOnly(item.lastTimestamp)}"
         val lastDayName = formatDayOnly(item.lastTimestamp)
@@ -945,26 +1044,85 @@ class MainActivity : AppCompatActivity() {
         } else {
             "${item.phoneNumber} | منذ ${item.daysAgo}ي ($lastDayName • ${formatDateKey(item.lastTimestamp)})"
         }
+        val extraNotes = notesForPhoneKey(key)
+
         return SpannableStringBuilder().apply {
             append(displayTitle)
             setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(RelativeSizeSpan(1.22f), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
             val s = length
             append("\n$statsLine")
             setSpan(ForegroundColorSpan(colorSubText()), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(RelativeSizeSpan(0.84f), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
             if (item.note.isNotBlank()) {
                 val sn = length
                 append("\nملاحظة: ${item.note}")
                 setSpan(ForegroundColorSpan(colorAccent()), sn, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 setSpan(RelativeSizeSpan(0.82f), sn, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
+
+            if (extraNotes.isNotEmpty()) {
+                val se = length
+                val preview = extraNotes.take(2).joinToString(" | ") { "${it.title}: ${it.body.ifBlank { "صورة" }}" }
+                append("\nملاحظات (${extraNotes.size}): $preview")
+                setSpan(ForegroundColorSpan(colorAccent()), se, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(RelativeSizeSpan(0.78f), se, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+
             val sd = length
             append("\n$rangeLine")
             setSpan(ForegroundColorSpan(colorSubText()), sd, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(RelativeSizeSpan(0.74f), sd, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }.let(::SpannableString)
     }
+
+    // ==================== الشطب التلقائي للتذكيرات عند الاتصال أو الاستلام ====================
+
+    private fun autoClearCompletedRemindersFromCallLog() {
+        if (remindersMap.isEmpty()) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return
+        val latestAnsweredOrOutgoingByKey = mutableMapOf<String, Long>()
+        contentResolver.query(
+            CallLog.Calls.CONTENT_URI,
+            arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DATE),
+            null,
+            null,
+            "${CallLog.Calls.DATE} DESC"
+        )?.use { c ->
+            val ni = c.getColumnIndex(CallLog.Calls.NUMBER)
+            val ti = c.getColumnIndex(CallLog.Calls.TYPE)
+            val di = c.getColumnIndex(CallLog.Calls.DATE)
+            while (c.moveToNext()) {
+                val raw = if (ni >= 0) c.getString(ni) else null
+                val type = if (ti >= 0) c.getInt(ti) else -1
+                val ts = if (di >= 0) c.getLong(di) else 0L
+                if (raw.isNullOrBlank() || ts <= 0L) continue
+                if (type == CallLog.Calls.OUTGOING_TYPE || type == CallLog.Calls.INCOMING_TYPE) {
+                    val key = normalizePhoneKey(raw)
+                    if (key.isNotBlank()) {
+                        val prev = latestAnsweredOrOutgoingByKey[key] ?: 0L
+                        if (ts > prev) latestAnsweredOrOutgoingByKey[key] = ts
+                    }
+                }
+            }
+        }
+
+        var changed = false
+        val iterator = remindersMap.entries.iterator()
+        while (iterator.hasNext()) {
+            val (key, reminder) = iterator.next()
+            val lastCallTs = latestAnsweredOrOutgoingByKey[key] ?: 0L
+            if (lastCallTs >= reminder.dueTimestamp) {
+                iterator.remove()
+                changed = true
+            }
+        }
+        if (changed) saveRemindersMap()
+    }
+
+    // ==================== الدوال المساعدة والمزامنة ====================
 
     private fun setupControlsAboveList() {
         val parent = lvCalls.parent as? ViewGroup ?: return
@@ -995,39 +1153,25 @@ class MainActivity : AppCompatActivity() {
             text = "المنقطعة"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 3 }
-            setOnClickListener {
-                resetCustomFilters()
-                currentFilterMode = FilterMode.ALL_INACTIVE
-                renderFilteredList()
-            }
+            setOnClickListener { resetCustomFilters(); currentFilterMode = FilterMode.ALL_INACTIVE; renderFilteredList() }
         }
         btnWeekday = Button(this).apply {
             text = "يوم أسبوع"
             textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 3
-                marginEnd = 3
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 3; marginEnd = 3 }
             setOnClickListener { showWeekdayPickerDialog() }
         }
         btnSort = Button(this).apply {
             text = "فرز"
             textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 3
-                marginEnd = 3
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 3; marginEnd = 3 }
             setOnClickListener { showSortAndFilterDialog() }
         }
         btnReminders = Button(this).apply {
             text = "التذكيرات"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 3 }
-            setOnClickListener {
-                resetCustomFilters()
-                currentFilterMode = FilterMode.REMINDERS_LIST
-                renderFilteredList()
-            }
+            setOnClickListener { resetCustomFilters(); currentFilterMode = FilterMode.REMINDERS_LIST; renderFilteredList() }
         }
         row1.addView(btnAll)
         row1.addView(btnWeekday)
@@ -1054,29 +1198,14 @@ class MainActivity : AppCompatActivity() {
         btnOldArchive = Button(this).apply {
             text = "+120ي"
             textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 3
-                marginEnd = 3
-            }
-            setOnClickListener {
-                resetCustomFilters()
-                currentFilterMode = FilterMode.OLD_ARCHIVE_120_PLUS
-                renderFilteredList()
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 3; marginEnd = 3 }
+            setOnClickListener { resetCustomFilters(); currentFilterMode = FilterMode.OLD_ARCHIVE_120_PLUS; renderFilteredList() }
         }
         btnNotes = Button(this).apply {
             text = "الملاحظات"
             textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = 3
-                marginEnd = 3
-            }
-            setOnClickListener {
-                resetCustomFilters()
-                selectedNoteTopicFilter = null
-                currentFilterMode = FilterMode.NOTES_ONLY
-                renderFilteredList()
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = 3; marginEnd = 3 }
+            setOnClickListener { resetCustomFilters(); selectedNoteTopicFilter = null; currentFilterMode = FilterMode.NOTES_ONLY; renderFilteredList() }
         }
         btnBackup = Button(this).apply {
             text = "نسخ/شطب"
@@ -1197,15 +1326,10 @@ class MainActivity : AppCompatActivity() {
         try {
             startActivity(intent)
         } catch (_: Exception) {
-            startActivity(
-                Intent.createChooser(
-                    Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, text)
-                    },
-                    "مشاركة"
-                )
-            )
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }, "مشاركة"))
         }
     }
 
@@ -1251,7 +1375,7 @@ class MainActivity : AppCompatActivity() {
                     .setTitle(displayName)
                     .setItems(arrayOf("إضافة ملاحظة", "تذكير", "شطب مؤقت", "شطب نهائي")) { _, w ->
                         when (w) {
-                            0 -> showSaveNoteDialog(initialPerson = displayName, initialPhone = item.phoneNumber)
+                            0 -> showSaveNoteDialog(initialTopic = displayName, initialPerson = displayName, initialPhone = item.phoneNumber)
                             1 -> showScheduleReminderDialog(item)
                             2 -> ignorePhoneNumberTemporarily(item.phoneNumber)
                             3 -> ignorePhoneNumberPermanently(item)
@@ -1265,8 +1389,7 @@ class MainActivity : AppCompatActivity() {
     private fun loadExtraNotesMap(): MutableMap<String, MutableList<ExtraNote>> {
         val map = mutableMapOf<String, MutableList<ExtraNote>>()
         try {
-            val raw = getSharedPreferences(extraNotesPrefsName, Context.MODE_PRIVATE)
-                .getString(extraNotesKey, null) ?: return map
+            val raw = getSharedPreferences(extraNotesPrefsName, Context.MODE_PRIVATE).getString(extraNotesKey, null) ?: return map
             val root = JSONObject(raw)
             root.keys().forEach { key ->
                 val arr = root.optJSONArray(key) ?: return@forEach
@@ -1313,10 +1436,7 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         }
-        getSharedPreferences(extraNotesPrefsName, Context.MODE_PRIVATE)
-            .edit()
-            .putString(extraNotesKey, root.toString())
-            .apply()
+        getSharedPreferences(extraNotesPrefsName, Context.MODE_PRIVATE).edit().putString(extraNotesKey, root.toString()).apply()
     }
 
     private fun resetCustomFilters() {
@@ -1360,14 +1480,10 @@ class MainActivity : AppCompatActivity() {
         try {
             val prefs = getSharedPreferences(ignoredPrefsName, Context.MODE_PRIVATE)
             prefs.getString(ignoredKey, null)?.let { JSONArray(it) }?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    normalizePhoneKey(arr.optString(i, "")).takeIf { it.isNotBlank() }?.let(t::add)
-                }
+                for (i in 0 until arr.length()) normalizePhoneKey(arr.optString(i, "")).takeIf { it.isNotBlank() }?.let(t::add)
             }
             prefs.getString(permanentIgnoredKey, null)?.let { JSONArray(it) }?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    normalizePhoneKey(arr.optString(i, "")).takeIf { it.isNotBlank() }?.let(p::add)
-                }
+                for (i in 0 until arr.length()) normalizePhoneKey(arr.optString(i, "")).takeIf { it.isNotBlank() }?.let(p::add)
             }
         } catch (_: Exception) {
         }
@@ -1476,8 +1592,7 @@ class MainActivity : AppCompatActivity() {
     private fun loadRemindersMap(): MutableMap<String, FollowUpReminder> {
         val map = mutableMapOf<String, FollowUpReminder>()
         try {
-            val raw = getSharedPreferences(remindersPrefsName, Context.MODE_PRIVATE)
-                .getString(remindersKey, null) ?: return map
+            val raw = getSharedPreferences(remindersPrefsName, Context.MODE_PRIVATE).getString(remindersKey, null) ?: return map
             val root = JSONObject(raw)
             root.keys().forEach { k ->
                 val obj = root.optJSONObject(k) ?: return@forEach
@@ -1508,10 +1623,7 @@ class MainActivity : AppCompatActivity() {
                 put("repeatMode", r.repeatMode.name)
             })
         }
-        getSharedPreferences(remindersPrefsName, Context.MODE_PRIVATE)
-            .edit()
-            .putString(remindersKey, root.toString())
-            .apply()
+        getSharedPreferences(remindersPrefsName, Context.MODE_PRIVATE).edit().putString(remindersKey, root.toString()).apply()
     }
 
     private fun showScheduleReminderDialog(item: TrackedEntry) {
@@ -1603,12 +1715,8 @@ class MainActivity : AppCompatActivity() {
             try {
                 val text = contentResolver.openInputStream(uri)?.use { BufferedReader(InputStreamReader(it)).readText() } ?: return@launch
                 val root = JSONObject(text)
-                root.optJSONObject("records")?.let {
-                    getSharedPreferences(archivePrefsName, Context.MODE_PRIVATE).edit().putString(archiveKey, it.toString()).apply()
-                }
-                root.optJSONObject("extraNotes")?.let {
-                    getSharedPreferences(extraNotesPrefsName, Context.MODE_PRIVATE).edit().putString(extraNotesKey, it.toString()).apply()
-                }
+                root.optJSONObject("records")?.let { getSharedPreferences(archivePrefsName, Context.MODE_PRIVATE).edit().putString(archiveKey, it.toString()).apply() }
+                root.optJSONObject("extraNotes")?.let { getSharedPreferences(extraNotesPrefsName, Context.MODE_PRIVATE).edit().putString(extraNotesKey, it.toString()).apply() }
                 extraNotesMap = loadExtraNotesMap()
                 withContext(Dispatchers.Main) { syncAndLoadData() }
             } catch (_: Exception) {
@@ -1617,30 +1725,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showBetweenDaysDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 24, 40, 12)
-        }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 24, 40, 12) }
         val f = EditText(this).apply { hint = "من يوم"; inputType = android.text.InputType.TYPE_CLASS_NUMBER }
         val t = EditText(this).apply { hint = "إلى يوم"; inputType = android.text.InputType.TYPE_CLASS_NUMBER }
-        box.addView(f)
-        box.addView(t)
-        AlertDialog.Builder(this)
-            .setTitle("الأيام بين فترة وفترة")
-            .setView(box)
-            .setPositiveButton("تطبيق") { _, _ ->
-                val fv = f.text.toString().toLongOrNull()
-                val tv = t.text.toString().toLongOrNull()
-                if (fv != null && tv != null && tv >= fv) {
-                    resetCustomFilters()
-                    minDaysFilter = fv
-                    maxDaysFilter = tv
-                    currentFilterMode = FilterMode.DAYS_BETWEEN
-                    renderFilteredList()
-                }
-            }
-            .setNegativeButton("إلغاء", null)
-            .show()
+        box.addView(f); box.addView(t)
+        AlertDialog.Builder(this).setTitle("الأيام بين فترة وفترة").setView(box).setPositiveButton("تطبيق") { _, _ ->
+            val fv = f.text.toString().toLongOrNull(); val tv = t.text.toString().toLongOrNull()
+            if (fv != null && tv != null && tv >= fv) { resetCustomFilters(); minDaysFilter = fv; maxDaysFilter = tv; currentFilterMode = FilterMode.DAYS_BETWEEN; renderFilteredList() }
+        }.setNegativeButton("إلغاء", null).show()
     }
 
     private fun pickDateRangeStart() {
@@ -1655,64 +1747,32 @@ class MainActivity : AppCompatActivity() {
         val cal = Calendar.getInstance().apply { timeInMillis = startMillis }
         DatePickerDialog(this, { _, y, m, d ->
             val end = Calendar.getInstance().apply { set(y, m, d, 23, 59, 59); set(Calendar.MILLISECOND, 999) }.timeInMillis
-            if (end >= startMillis) {
-                resetCustomFilters()
-                startDateMillisFilter = startMillis
-                endDateMillisFilter = end
-                currentFilterMode = FilterMode.DATE_RANGE
-                renderFilteredList()
-            }
+            if (end >= startMillis) { resetCustomFilters(); startDateMillisFilter = startMillis; endDateMillisFilter = end; currentFilterMode = FilterMode.DATE_RANGE; renderFilteredList() }
         }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
     }
 
     private fun dayLabelForCalendarDay(calDay: Int): String = when (calDay) {
-        Calendar.SATURDAY -> "السبت"
-        Calendar.SUNDAY -> "الأحد"
-        Calendar.MONDAY -> "الإثنين"
-        Calendar.TUESDAY -> "الثلاثاء"
-        Calendar.WEDNESDAY -> "الأربعاء"
-        Calendar.THURSDAY -> "الخميس"
-        Calendar.FRIDAY -> "الجمعة"
-        else -> "اليوم"
+        Calendar.SATURDAY -> "السبت"; Calendar.SUNDAY -> "الأحد"; Calendar.MONDAY -> "الإثنين"; Calendar.TUESDAY -> "الثلاثاء"; Calendar.WEDNESDAY -> "الأربعاء"; Calendar.THURSDAY -> "الخميس"; Calendar.FRIDAY -> "الجمعة"; else -> "اليوم"
     }
 
     private fun showSpecificDatePickerDialog() {
         val cal = Calendar.getInstance()
-        DatePickerDialog(this, { _, y, m, d ->
-            resetCustomFilters()
-            currentFilterMode = FilterMode.SPECIFIC_DATE
-            selectedSpecificDateKey = formatDateKey(Calendar.getInstance().apply { set(y, m, d) }.timeInMillis)
-            renderFilteredList()
-        }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
+        DatePickerDialog(this, { _, y, m, d -> resetCustomFilters(); currentFilterMode = FilterMode.SPECIFIC_DATE; selectedSpecificDateKey = formatDateKey(Calendar.getInstance().apply { set(y, m, d) }.timeInMillis); renderFilteredList() }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
     }
 
-    private fun hasAllPermissions(): Boolean = requiredPermissions.all {
-        ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun checkAndRequestPermissions() {
-        requiredPermissions.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-            .takeIf { it.isNotEmpty() }
-            ?.let { permissionLauncher.launch(it.toTypedArray()) }
-    }
+    private fun hasAllPermissions(): Boolean = requiredPermissions.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+    private fun checkAndRequestPermissions() { requiredPermissions.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }.takeIf { it.isNotEmpty() }?.let { permissionLauncher.launch(it.toTypedArray()) } }
 
     private fun normalizePhoneKey(raw: String): String {
         var d = raw.replace(Regex("[^0-9]"), "")
         if (d.startsWith("00")) d = d.drop(2)
-        for (p in listOf("967", "966", "971", "20")) {
-            if (d.startsWith(p) && d.length - p.length >= 7) {
-                d = d.drop(p.length)
-                break
-            }
-        }
+        for (p in listOf("967", "966", "971", "20")) if (d.startsWith(p) && d.length - p.length >= 7) { d = d.drop(p.length); break }
         return if (d.length > 9) d.takeLast(9) else d
     }
 
     private fun resolveDisplayName(item: TrackedEntry): String {
         val k = normalizePhoneKey(item.phoneNumber)
-        return contactsNameByKey[k]?.takeIf { it.isNotBlank() }
-            ?: item.name?.takeIf { it.isNotBlank() && normalizePhoneKey(it) != k }
-            ?: item.phoneNumber
+        return contactsNameByKey[k]?.takeIf { it.isNotBlank() } ?: item.name?.takeIf { it.isNotBlank() && normalizePhoneKey(it) != k } ?: item.phoneNumber
     }
 
     private fun formatDateKey(ts: Long): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ts))
@@ -1727,22 +1787,9 @@ class MainActivity : AppCompatActivity() {
             val root = JSONObject(raw)
             root.keys().forEach { k ->
                 val o = root.optJSONObject(k) ?: return@forEach
-                val ph = o.optString("phoneNumber", "")
-                val ts = o.optLong("lastTimestamp", 0L)
+                val ph = o.optString("phoneNumber", ""); val ts = o.optLong("lastTimestamp", 0L)
                 if (ph.isNotBlank() && ts > 0L) {
-                    map[k] = TrackedEntry(
-                        ph,
-                        o.optString("name", "").takeIf { it.isNotBlank() },
-                        o.optString("callTypeLabel", "مكالمة"),
-                        o.optString("callArrow", "•"),
-                        o.optString("statusCode", "UNREACHED"),
-                        o.optLong("firstTimestamp", ts).let { if (it <= 0L) ts else it },
-                        ts,
-                        o.optInt("callsCount", 1).coerceAtLeast(1),
-                        o.optLong("totalDurationSeconds", 0L).coerceAtLeast(0L),
-                        0L,
-                        o.optString("note", "")
-                    )
+                    map[k] = TrackedEntry(ph, o.optString("name", "").takeIf { it.isNotBlank() }, o.optString("callTypeLabel", "مكالمة"), o.optString("callArrow", "•"), o.optString("statusCode", "UNREACHED"), o.optLong("firstTimestamp", ts).let { if (it <= 0L) ts else it }, ts, o.optInt("callsCount", 1).coerceAtLeast(1), o.optLong("totalDurationSeconds", 0L).coerceAtLeast(0L), 0L, o.optString("note", ""))
                 }
             }
         } catch (_: Exception) {
@@ -1752,40 +1799,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveArchiveMap(map: Map<String, TrackedEntry>) {
         val root = JSONObject()
-        map.forEach { (k, e) ->
-            root.put(k, JSONObject().apply {
-                put("phoneNumber", e.phoneNumber)
-                put("name", e.name ?: "")
-                put("callTypeLabel", e.callTypeLabel)
-                put("callArrow", e.callArrow)
-                put("statusCode", e.statusCode)
-                put("firstTimestamp", e.firstTimestamp)
-                put("lastTimestamp", e.lastTimestamp)
-                put("callsCount", e.callsCount)
-                put("totalDurationSeconds", e.totalDurationSeconds)
-                put("note", e.note)
-            })
-        }
-        getSharedPreferences(archivePrefsName, Context.MODE_PRIVATE)
-            .edit()
-            .putString(archiveKey, root.toString())
-            .apply()
+        map.forEach { (k, e) -> root.put(k, JSONObject().apply { put("phoneNumber", e.phoneNumber); put("name", e.name ?: ""); put("callTypeLabel", e.callTypeLabel); put("callArrow", e.callArrow); put("statusCode", e.statusCode); put("firstTimestamp", e.firstTimestamp); put("lastTimestamp", e.lastTimestamp); put("callsCount", e.callsCount); put("totalDurationSeconds", e.totalDurationSeconds); put("note", e.note) }) }
+        getSharedPreferences(archivePrefsName, Context.MODE_PRIVATE).edit().putString(archiveKey, root.toString()).apply()
     }
 
     private fun loadAllContactsNamesMap(): Map<String, String> {
         val map = mutableMapOf<String, String>()
         val list = mutableListOf<ContactItem>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            return map
-        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return map
         try {
-            contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME),
-                null,
-                null,
-                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC"
-            )?.use { c ->
+            contentResolver.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI, arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME), null, null, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC")?.use { c ->
                 val ni = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
                 val di = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                 while (c.moveToNext()) {
@@ -1809,6 +1832,7 @@ class MainActivity : AppCompatActivity() {
             val all = withContext(Dispatchers.IO) {
                 val now = System.currentTimeMillis()
                 contactsNameByKey = loadAllContactsNamesMap()
+                autoClearCompletedRemindersFromCallLog()
                 val merged = loadArchiveMap()
                 scanLatestFromSystemLog(merged).forEach { (key, s) ->
                     if (isPhoneIgnored(key)) return@forEach
@@ -1826,11 +1850,7 @@ class MainActivity : AppCompatActivity() {
                         ex.copy(name = resolved)
                     }
                 }
-                merged.forEach { (k, e) ->
-                    contactsNameByKey[k]?.takeIf { it.isNotBlank() }?.let {
-                        if (e.name != it) merged[k] = e.copy(name = it)
-                    }
-                }
+                merged.forEach { (k, e) -> contactsNameByKey[k]?.takeIf { it.isNotBlank() }?.let { if (e.name != it) merged[k] = e.copy(name = it) } }
                 saveArchiveMap(merged)
                 merged.values.filter { !isPhoneIgnored(normalizePhoneKey(it.phoneNumber)) }.map { e ->
                     e.copy(
@@ -1845,11 +1865,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applySort(list: List<TrackedEntry>): List<TrackedEntry> = when (currentSortMode) {
-        SortMode.MOST_CONTACTED -> list.sortedWith(
-            compareByDescending<TrackedEntry> { it.callsCount }
-                .thenByDescending { it.totalDurationSeconds }
-                .thenByDescending { it.lastTimestamp }
-        )
+        SortMode.MOST_CONTACTED -> list.sortedWith(compareByDescending<TrackedEntry> { it.callsCount }.thenByDescending { it.totalDurationSeconds }.thenByDescending { it.lastTimestamp })
         SortMode.NEWEST_DATE -> list.sortedByDescending { it.lastTimestamp }
         SortMode.LONGEST_INACTIVE -> list.sortedByDescending { it.daysAgo }
     }
@@ -1858,35 +1874,18 @@ class MainActivity : AppCompatActivity() {
         if (searchQuery.isBlank()) return true
         val q = searchQuery.lowercase(Locale.getDefault())
         val nq = normalizePhoneKey(searchQuery)
-        return resolveDisplayName(entry).lowercase().contains(q) ||
-            entry.phoneNumber.contains(q) ||
-            (nq.isNotBlank() && normalizePhoneKey(entry.phoneNumber).contains(nq)) ||
-            entry.note.lowercase().contains(q)
+        return resolveDisplayName(entry).lowercase().contains(q) || entry.phoneNumber.contains(q) || (nq.isNotBlank() && normalizePhoneKey(entry.phoneNumber).contains(nq)) || entry.note.lowercase().contains(q)
     }
 
     private fun scanLatestFromSystemLog(existingArchive: Map<String, TrackedEntry>): Map<String, TrackedEntry> {
         val map = mutableMapOf<String, TrackedEntry>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
-            return map
-        }
-        contentResolver.query(
-            CallLog.Calls.CONTENT_URI,
-            arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION),
-            null,
-            null,
-            "${CallLog.Calls.DATE} DESC"
-        )?.use { c ->
-            val ni = c.getColumnIndex(CallLog.Calls.NUMBER)
-            val di = c.getColumnIndex(CallLog.Calls.CACHED_NAME)
-            val ti = c.getColumnIndex(CallLog.Calls.TYPE)
-            val dai = c.getColumnIndex(CallLog.Calls.DATE)
-            val duri = c.getColumnIndex(CallLog.Calls.DURATION)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return map
+        contentResolver.query(CallLog.Calls.CONTENT_URI, arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.TYPE, CallLog.Calls.DATE, CallLog.Calls.DURATION), null, null, "${CallLog.Calls.DATE} DESC")?.use { c ->
+            val ni = c.getColumnIndex(CallLog.Calls.NUMBER); val di = c.getColumnIndex(CallLog.Calls.CACHED_NAME); val ti = c.getColumnIndex(CallLog.Calls.TYPE); val dai = c.getColumnIndex(CallLog.Calls.DATE); val duri = c.getColumnIndex(CallLog.Calls.DURATION)
             while (c.moveToNext()) {
-                val raw = if (ni >= 0) c.getString(ni) else null
-                val date = if (dai >= 0) c.getLong(dai) else 0L
+                val raw = if (ni >= 0) c.getString(ni) else null; val date = if (dai >= 0) c.getLong(dai) else 0L
                 if (raw.isNullOrBlank() || date <= 0L) continue
-                val clean = raw.trim().replace(Regex("\\s+"), "")
-                val key = normalizePhoneKey(clean)
+                val clean = raw.trim().replace(Regex("\\s+"), ""); val key = normalizePhoneKey(clean)
                 if (key.isBlank() || isPhoneIgnored(key)) continue
                 val dur = if (duri >= 0) c.getLong(duri).coerceAtLeast(0L) else 0L
                 val (label, arrow, code) = when (if (ti >= 0) c.getInt(ti) else -1) {
@@ -1896,27 +1895,8 @@ class MainActivity : AppCompatActivity() {
                     else -> Triple("مكالمة", "•", "UNREACHED")
                 }
                 val prev = map[key]
-                if (prev == null) {
-                    map[key] = TrackedEntry(
-                        clean,
-                        contactsNameByKey[key] ?: (if (di >= 0) c.getString(di)?.takeIf { it.isNotBlank() } else null) ?: existingArchive[key]?.name,
-                        label,
-                        arrow,
-                        code,
-                        date,
-                        date,
-                        1,
-                        dur,
-                        0L,
-                        existingArchive[key]?.note.orEmpty()
-                    )
-                } else {
-                    map[key] = prev.copy(
-                        firstTimestamp = minOf(prev.firstTimestamp, date),
-                        callsCount = prev.callsCount + 1,
-                        totalDurationSeconds = prev.totalDurationSeconds + dur
-                    )
-                }
+                if (prev == null) map[key] = TrackedEntry(clean, contactsNameByKey[key] ?: (if (di >= 0) c.getString(di)?.takeIf { it.isNotBlank() } else null) ?: existingArchive[key]?.name, label, arrow, code, date, date, 1, dur, 0L, existingArchive[key]?.note.orEmpty())
+                else map[key] = prev.copy(firstTimestamp = minOf(prev.firstTimestamp, date), callsCount = prev.callsCount + 1, totalDurationSeconds = prev.totalDurationSeconds + dur)
             }
         }
         return map
